@@ -45,14 +45,15 @@ impl Running {
 
     pub fn finish(
         self,
-        store: &Store,
+        store: &mut Store,
         world: &mut World,
         now: Duration,
         reason: Option<&str>,
-    ) -> Result<(Key, bool), Error> {
-        let blocked = restore(world, self.preset.resource(), self.snapshot).is_err();
-        store.finish(&self.key, now, reason, blocked)?;
-        Ok((self.key, blocked))
+    ) -> Result<(Key, bool, Option<Purchase>), Error> {
+        let resource = self.preset.resource();
+        let blocked = restore(world, resource, self.snapshot).is_err();
+        let next = store.finish(&self.key, resource, now, reason, blocked)?;
+        Ok((self.key, blocked, next))
     }
 }
 

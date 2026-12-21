@@ -47,6 +47,13 @@ pub struct Purchase {
     pub preset: Preset,
 }
 
+pub struct Review {
+    pub key: Key,
+    pub preset: String,
+    pub reason: String,
+    pub elapsed_ms: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct RawPurchase {
     pub source: String,

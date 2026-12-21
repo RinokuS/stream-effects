@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 use std::time::Duration;
-use stream_effects::{Engine, Event, Kind, RawPurchase, Status, World};
+use stream_effects::{Engine, Event, Status, World};
 
 mod common;
 use common::{assert_row, reward};
@@ -177,17 +177,7 @@ fn unsupported_events_are_explicit_errors() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::default();
     let mut engine = Engine::open(dir.path(), &mut world).unwrap();
-    let donation = Event::Purchase(RawPurchase {
-        source: "payment-sim".into(),
-        kind: Kind::Donation,
-        operation_id: "p1".into(),
-        reward_id: None,
-        preset: Some("blur".into()),
-        text: String::new(),
-        transport_id: String::new(),
-    });
     for event in [
-        donation,
         Event::Disconnect,
         Event::Reconnect,
         Event::ManualCheckComplete,

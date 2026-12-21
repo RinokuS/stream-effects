@@ -2,6 +2,40 @@ use std::process::Command;
 use stream_effects::Store;
 
 #[test]
+fn review_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let demo = dir.path().join(".local/demo");
+    drop(Store::open(&demo).unwrap());
+    let db = rusqlite::Connection::open(demo.join("state.sqlite3")).unwrap();
+    db.execute_batch(
+        "INSERT INTO operations
+         (source, kind, operation_id, preset, resource, phase, review, reason, elapsed_ms)
+         VALUES ('payment-sim', 'donation', 'interrupted', 'blur', 'screen', 'done', 1, 'stopped', 2123),
+                ('payment-sim', 'donation', 'queued', 'blur', 'screen', 'done', 1, 'stopped', NULL),
+                ('payment-sim', 'donation', 'successful', 'sensitivity', 'mouse', 'done', 0, NULL, 10000);",
+    ).unwrap();
+    for stopped in [false, true] {
+        db.execute("UPDATE session SET stopped = ?1", [stopped])
+            .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_stream-effects"))
+            .current_dir(dir.path())
+            .arg("demo")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), !stopped);
+        let text = String::from_utf8(output.stdout).unwrap();
+        for (id, elapsed) in [("interrupted", "2123"), ("queued", "unknown")] {
+            assert_eq!(text.matches(id).count(), 1, "{text}");
+            let line = text.lines().find(|line| line.contains(id)).unwrap();
+            for field in ["payment-sim", "donation", "blur", "stopped", elapsed] {
+                assert!(line.contains(field), "{line}");
+            }
+        }
+        assert!(!text.contains("successful"));
+    }
+}
+
+#[test]
 fn stopped_demo_requires_operator_without_creating_a_purchase() {
     let dir = tempfile::tempdir().unwrap();
     let demo = dir.path().join(".local/demo");

@@ -3,10 +3,25 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 use stream_effects::{Engine, Error, Event, Kind, RawPurchase, World};
 
+fn review_report(engine: &Engine) -> Result<(), Error> {
+    println!("Платежи на разбор:");
+    for review in engine.reviews()? {
+        let elapsed = review
+            .elapsed_ms
+            .map_or_else(|| "unknown".into(), |ms| format!("{ms}ms"));
+        println!(
+            "{}:donation:{} {} {} {elapsed}",
+            review.key.source, review.key.operation_id, review.preset, review.reason
+        );
+    }
+    Ok(())
+}
+
 fn demo() -> Result<(), Error> {
     let mut world = World::default();
     let mut engine = Engine::open(Path::new(".local/demo"), &mut world)?;
     if engine.stopped()? {
+        review_report(&engine)?;
         return Err("Сеанс остановлен: требуется команда Resume от оператора".into());
     }
     let stamp = SystemTime::now()
@@ -24,10 +39,10 @@ fn demo() -> Result<(), Error> {
     engine.advance_to(Duration::ZERO, &[reward], &mut world)?;
     engine.advance_to(Duration::from_secs(10), &[], &mut world)?;
     engine.shutdown(&mut world)?;
-    for line in engine.log {
+    for line in &engine.log {
         println!("{line}");
     }
-    Ok(())
+    review_report(&engine)
 }
 
 fn main() -> ExitCode {
