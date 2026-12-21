@@ -2,9 +2,9 @@ use crate::{Error, Key, Preset, Purchase, Resource, Store, World};
 use std::time::Duration;
 
 pub(crate) struct Running {
-    pub key: Key,
-    pub resource: Resource,
-    pub snapshot: i32,
+    key: Key,
+    preset: Preset,
+    snapshot: i32,
     pub deadline: Duration,
 }
 
@@ -18,31 +18,41 @@ impl Running {
         Ok(deadline)
     }
 
-    pub fn start(
+    pub fn arm(
         store: &Store,
-        world: &mut World,
-        purchase: Purchase,
-        now: Duration,
+        world: &World,
+        purchase: &Purchase,
         deadline: Duration,
     ) -> Result<Self, Error> {
         let resource = purchase.preset.resource();
         let snapshot = world.read(resource);
         store.arm(&purchase.key, snapshot)?;
-        let target = world.apply(purchase.preset);
-        if world.read(resource) != target {
-            restore(world, resource, snapshot)?;
-            return Err("Не удалось проверить запуск".into());
-        }
-        if let Err(error) = store.activate(&purchase.key, now) {
-            restore(world, resource, snapshot)?;
-            return Err(error);
-        }
         Ok(Self {
-            key: purchase.key,
-            resource,
+            key: purchase.key.clone(),
+            preset: purchase.preset,
             snapshot,
             deadline,
         })
+    }
+
+    pub fn apply(&self, world: &mut World) -> Result<(), &'static str> {
+        let target = world.apply(self.preset)?;
+        if !world.verify(self.preset.resource(), target) {
+            return Err("verification_failed");
+        }
+        Ok(())
+    }
+
+    pub fn finish(
+        self,
+        store: &Store,
+        world: &mut World,
+        now: Duration,
+        reason: Option<&str>,
+    ) -> Result<(Key, bool), Error> {
+        let blocked = restore(world, self.preset.resource(), self.snapshot).is_err();
+        store.finish(&self.key, now, reason, blocked)?;
+        Ok((self.key, blocked))
     }
 }
 

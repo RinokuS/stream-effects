@@ -1,4 +1,29 @@
 use std::process::Command;
+use stream_effects::Store;
+
+#[test]
+fn stopped_demo_requires_operator_without_creating_a_purchase() {
+    let dir = tempfile::tempdir().unwrap();
+    let demo = dir.path().join(".local/demo");
+    drop(Store::open(&demo).unwrap());
+    let db = rusqlite::Connection::open(demo.join("state.sqlite3")).unwrap();
+    db.execute("UPDATE session SET stopped = 1", []).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_stream-effects"))
+        .current_dir(dir.path())
+        .arg("demo")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("остановлен"));
+    let stopped_and_empty: bool = db
+        .query_row(
+            "SELECT stopped AND NOT EXISTS(SELECT 1 FROM operations) FROM session",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(stopped_and_empty);
+}
 
 #[test]
 fn demo_order() {

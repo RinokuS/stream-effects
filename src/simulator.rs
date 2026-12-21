@@ -16,6 +16,10 @@ pub struct World {
     pub restores: usize,
     pub paused: bool,
     pub rewards: HashMap<String, Status>,
+    pub stop_before_apply: bool,
+    pub partial_apply: Option<Resource>,
+    pub fail_verify: Option<Resource>,
+    pub fail_restore: Option<Resource>,
 }
 
 impl World {
@@ -26,17 +30,34 @@ impl World {
         }
     }
 
-    pub(crate) fn apply(&mut self, preset: Preset) -> i32 {
+    pub(crate) fn apply(&mut self, preset: Preset) -> Result<i32, &'static str> {
         self.starts += 1;
+        let resource = preset.resource();
         let target = match preset {
             Preset::Blur => 1,
             Preset::Sensitivity => 80,
         };
-        self.write(preset.resource(), target);
-        target
+        if self.partial_apply == Some(resource) {
+            let partial = if self.read(resource) == target - 1 {
+                target + 1
+            } else {
+                target - 1
+            };
+            self.write(resource, partial);
+            return Err("partial_apply");
+        }
+        self.write(resource, target);
+        Ok(target)
+    }
+
+    pub(crate) fn verify(&self, resource: Resource, target: i32) -> bool {
+        self.fail_verify != Some(resource) && self.read(resource) == target
     }
 
     pub(crate) fn reset(&mut self, resource: Resource, snapshot: i32) {
+        if self.fail_restore == Some(resource) {
+            return;
+        }
         self.restores += 1;
         self.write(resource, snapshot);
     }

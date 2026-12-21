@@ -6,6 +6,9 @@ use stream_effects::{Engine, Error, Event, Kind, RawPurchase, World};
 fn demo() -> Result<(), Error> {
     let mut world = World::default();
     let mut engine = Engine::open(Path::new(".local/demo"), &mut world)?;
+    if engine.stopped()? {
+        return Err("Сеанс остановлен: требуется команда Resume от оператора".into());
+    }
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_nanos();

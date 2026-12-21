@@ -1,5 +1,7 @@
 use crate::executor::{Running, restore};
-use crate::{Decision, Error, Event, Key, Kind, Status, Store, World, normalize, platform};
+use crate::{
+    Decision, Error, Event, Key, Kind, Resource, Status, Store, World, normalize, platform,
+};
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,9 +14,13 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn open(dir: &Path, _: &mut World) -> Result<Self, Error> {
+    pub fn open(dir: &Path, world: &mut World) -> Result<Self, Error> {
         let store = Store::open(dir)?;
         store.require_idle()?;
+        if store.stopped()? {
+            store.pause(world.paused, true)?;
+            world.paused = true;
+        }
         Ok(Self {
             store,
             now: Duration::ZERO,
@@ -22,6 +28,10 @@ impl Engine {
             closed: false,
             log: Vec::new(),
         })
+    }
+
+    pub fn stopped(&self) -> Result<bool, Error> {
+        self.store.stopped()
     }
 
     pub fn advance_to(
@@ -36,31 +46,37 @@ impl Engine {
         if t < self.now {
             return Err("Нельзя перемещать время назад".into());
         }
-        if events
-            .iter()
-            .any(|e| !matches!(e, Event::Purchase(p) if p.kind == Kind::Points))
-        {
-            return Err("Поддерживаются только награды за баллы".into());
-        }
-
-        while let Some(running) = &self.running
-            && running.deadline <= t
+        let mut stop = events.iter().any(|e| matches!(e, Event::Stop));
+        if let Some(running) = &self.running
+            && (running.deadline < t || (running.deadline == t && !stop))
         {
             self.now = running.deadline;
-            restore(world, running.resource, running.snapshot)?;
-            self.store.finish(&running.key, self.now)?;
-            let key = self.running.take().unwrap().key;
-            self.record(&key, "restored");
-            if self.store.release_pause()? {
-                world.paused = false;
-            }
-            self.confirm(world, &key)?;
+            self.finish(world, None)?;
         }
         self.now = t;
+        if stop {
+            self.stop(world)?;
+        }
         let mut purchase_error = None;
         for event in events {
-            let Event::Purchase(raw) = event else {
-                unreachable!()
+            let raw = match event {
+                Event::Stop => continue,
+                Event::Resume => {
+                    if !stop {
+                        self.store.resume()?;
+                        self.release_pause(world)?;
+                    }
+                    continue;
+                }
+                Event::RetryRestore(resource) => {
+                    self.retry_restore(world, *resource)?;
+                    continue;
+                }
+                Event::Purchase(raw) if raw.kind == Kind::Points => raw,
+                _ => {
+                    purchase_error.get_or_insert_with(|| "Событие пока не поддерживается".into());
+                    continue;
+                }
             };
             let p = match normalize(raw.clone()) {
                 Ok(Some(p)) => p,
@@ -70,7 +86,13 @@ impl Engine {
                     continue;
                 }
             };
-            let deadline = Running::deadline(self.now, p.preset)?;
+            let deadline = match Running::deadline(self.now, p.preset) {
+                Ok(deadline) => deadline,
+                Err(error) => {
+                    purchase_error.get_or_insert(error);
+                    continue;
+                }
+            };
             let decision = self.store.admit(&p)?;
             match decision {
                 Decision::Duplicate => continue,
@@ -92,14 +114,72 @@ impl Engine {
                 self.confirm(world, &p.key)?;
                 continue;
             }
-            self.store.pause(world.paused)?;
+            self.store.pause(world.paused, false)?;
             world.paused = true;
-            let preset = p.preset;
-            let running = Running::start(&self.store, world, p, self.now, deadline)?;
-            self.record(&running.key, &format!("{} started", preset.name()));
-            self.running = Some(running);
+            let running = self
+                .running
+                .insert(Running::arm(&self.store, world, &p, deadline)?);
+            if std::mem::take(&mut world.stop_before_apply) {
+                stop = true;
+                self.stop(world)?;
+            } else if let Err(reason) = running.apply(world) {
+                self.finish(world, Some(reason))?;
+            } else if let Err(error) = self.store.activate(&p.key, self.now) {
+                self.finish(world, Some("activation_failed"))?;
+                return Err(error);
+            } else {
+                self.record(&p.key, &format!("{} started", p.preset.name()));
+            }
         }
         purchase_error.map_or(Ok(()), Err)
+    }
+
+    fn stop(&mut self, world: &mut World) -> Result<(), Error> {
+        let pause = self.store.pause(world.paused, true);
+        world.paused = true;
+        // Если стоп не записан, закрываем сеанс, но всё равно возвращаем снимок.
+        if pause.is_err() {
+            self.closed = true;
+        }
+        let finish = self.finish(world, Some("stopped"));
+        pause.and(finish)
+    }
+
+    fn finish(&mut self, world: &mut World, reason: Option<&str>) -> Result<(), Error> {
+        let Some(running) = self.running.take() else {
+            return Ok(());
+        };
+        let (key, blocked) = running.finish(&self.store, world, self.now, reason)?;
+        self.report_restore(world, &key, blocked)?;
+        self.confirm(world, &key)
+    }
+
+    fn retry_restore(&mut self, world: &mut World, resource: Resource) -> Result<(), Error> {
+        if let Some((key, snapshot)) = self.store.blocked(resource)? {
+            let blocked = restore(world, resource, snapshot).is_err();
+            if !blocked {
+                self.store.unblock(&key)?;
+            }
+            self.report_restore(world, &key, blocked)?;
+        }
+        Ok(())
+    }
+
+    fn report_restore(&mut self, world: &mut World, key: &Key, blocked: bool) -> Result<(), Error> {
+        if blocked {
+            self.record(key, "blocked: не удалось восстановить ресурс");
+        } else {
+            self.record(key, "restored");
+            self.release_pause(world)?;
+        }
+        Ok(())
+    }
+
+    fn release_pause(&self, world: &mut World) -> Result<(), Error> {
+        if !self.closed && self.store.release_pause()? {
+            world.paused = false;
+        }
+        Ok(())
     }
 
     fn record(&mut self, key: &Key, result: &str) {

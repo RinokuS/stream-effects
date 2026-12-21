@@ -1,24 +1,9 @@
 use rusqlite::Connection;
 use std::time::Duration;
-use stream_effects::{Engine, Event, Kind, RawPurchase, Resource, Status, World};
+use stream_effects::{Engine, Event, Kind, RawPurchase, Status, World};
 
-fn reward(id: &str, reward: &str) -> Event {
-    Event::Purchase(RawPurchase {
-        source: "twitch-sim".into(),
-        kind: Kind::Points,
-        operation_id: id.into(),
-        reward_id: Some(reward.into()),
-        preset: None,
-        text: String::new(),
-        transport_id: String::new(),
-    })
-}
-
-#[track_caller]
-fn assert_row(db: &Connection, sql: &str) {
-    let matches: bool = db.query_row(sql, [], |r| r.get(0)).unwrap();
-    assert!(matches, "{sql}");
-}
+mod common;
+use common::{assert_row, reward};
 
 #[test]
 fn one_winner() {
@@ -202,9 +187,6 @@ fn unsupported_events_are_explicit_errors() {
         transport_id: String::new(),
     });
     for event in [
-        Event::Stop,
-        Event::Resume,
-        Event::RetryRestore(Resource::Screen),
         donation,
         Event::Disconnect,
         Event::Reconnect,
