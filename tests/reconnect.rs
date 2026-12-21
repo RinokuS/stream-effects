@@ -199,6 +199,27 @@ fn unknown_status_does_not_hide_other_unconfirmed_results() {
 }
 
 #[test]
+fn pause_query_failure_before_first_reward_prevents_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    world.pause_unavailable = true;
+    engine
+        .advance_to(Duration::ZERO, &[reward("r", "reward-blur")], &mut world)
+        .unwrap();
+    assert_eq!(world.starts, 0);
+    assert_eq!(world.rewards["r"], Status::Canceled);
+    assert!(world.paused);
+    let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    assert_row(&db, "SELECT manual_check AND NOT own_pause FROM session");
+    assert_row(
+        &db,
+        "SELECT phase = 'done' AND snapshot IS NULL AND desired = 'CANCELED'
+         AND observed = 'CANCELED' FROM operations WHERE operation_id = 'r'",
+    );
+}
+
+#[test]
 fn pause_query_failure_during_reservation_keeps_admission_closed() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::default();

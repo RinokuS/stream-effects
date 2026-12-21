@@ -123,11 +123,14 @@ impl Engine {
                     continue;
                 }
             };
-            if p.key.kind == Kind::Points
-                && let Err(error) = Running::deadline(self.now, p.preset)
-            {
-                batch.error.get_or_insert(error);
-                continue;
+            if p.key.kind == Kind::Points {
+                if let Err(error) = Running::deadline(self.now, p.preset) {
+                    batch.error.get_or_insert(error);
+                    continue;
+                }
+                if world.group_pause().is_none() {
+                    self.sync_pause(world)?;
+                }
             }
             let decision = self
                 .store
