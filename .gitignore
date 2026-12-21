@@ -7,14 +7,12 @@ target/
 /dist/
 /.worktrees/
 
-# Spec Kit: share commands and templates, not OpenCode state or Python caches.
-/.opencode/*
-!/.opencode/commands/
-/.opencode/commands/*
-!/.opencode/commands/speckit.*.md
-/.specify/**/__pycache__/
-/.specify/**/*.pyc
-/.specify/workflows/runs/
+# Local development tools, notes and agent instructions.
+/.opencode/
+/.specify/
+/docs/
+/START_HERE.md
+/AGENTS.md
 
 # Agent scratch space, machine-specific state and real event captures.
 /.agent/

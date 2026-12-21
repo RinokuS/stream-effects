@@ -1,6 +1,7 @@
 [package]
 name = "stream-effects"
 version = "0.1.0"
+license = "MIT"
 edition = "2024"
 rust-version = "1.89"
 

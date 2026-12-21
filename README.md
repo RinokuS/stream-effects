@@ -4,6 +4,7 @@
 [![Docker: сборка и демо](https://github.com/RinokuS/stream-effects/actions/workflows/docker.yml/badge.svg?branch=001-stream-effects-v1)](https://github.com/RinokuS/stream-effects/actions/workflows/docker.yml)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-b7410e?logo=rust&logoColor=white)](Cargo.toml)
 [![SQLite встроена](https://img.shields.io/badge/SQLite-bundled-075985?logo=sqlite&logoColor=white)](src/schema.sql)
+[![Лицензия MIT](https://img.shields.io/badge/license-MIT-22863a)](LICENSE)
 [![Статус: локальный прототип](https://img.shields.io/badge/status-local%20prototype-6d28d9)](specs/001-stream-effects-v1/spec.md)
 
 **Зритель меняет условия игры на 10 секунд. Стример получает обратно свои настройки.**
@@ -105,8 +106,8 @@ docker compose run --rm app
 ```
 
 [`Dockerfile`](Dockerfile) собирает оптимизированную версию на Rust 1.89 с `Cargo.lock`.
-В финальный образ на базе Debian Slim копируется только исполняемый файл. Он работает
-без прав root. После строки `Платежи на разбор:` демо завершается, и `--rm` удаляет
+В финальный образ на базе Debian Slim попадают исполняемый файл и лицензия.
+Демо работает без прав root. После строки `Платежи на разбор:` оно завершается, и `--rm` удаляет
 контейнер. Для повторного запуска достаточно последней команды. После обновления
 исходников повторите сборку или используйте команду из [быстрого старта](#быстрый-старт).
 
@@ -302,7 +303,7 @@ cargo run --release --locked -- demo
 | Имитаторы устройств и платформы | [`simulator.rs`](src/simulator.rs) · [`platform.rs`](src/platform.rs) |
 | Сценарий командной строки | [`main.rs`](src/main.rs) · [контракт демо](specs/001-stream-effects-v1/contracts/simulator.md) |
 
-Подробности: [архитектурные решения](docs/superpowers/specs/2026-12-21-stream-effects-v1-design.md),
+Подробности: [архитектурные решения](specs/001-stream-effects-v1/research.md),
 [требования](specs/001-stream-effects-v1/spec.md), [модель данных](specs/001-stream-effects-v1/data-model.md)
 и [сценарии приёмки](specs/001-stream-effects-v1/quickstart.md).
 
@@ -315,13 +316,14 @@ cargo run --release --locked -- demo
 ### Участие в разработке
 
 Перед изменением поведения сверьтесь с [планом](specs/001-stream-effects-v1/plan.md)
-и [задачами Spec Kit](specs/001-stream-effects-v1/tasks.md). Порядок работы описан
-в [`AGENTS.md`](AGENTS.md). К исправлению ошибки добавьте тест, который её воспроизводит.
+и [задачами](specs/001-stream-effects-v1/tasks.md). К исправлению ошибки добавьте тест,
+который её воспроизводит. Перед отправкой изменений запустите [проверки](#проверки).
 
 В отчёте об ошибке укажите ОС, версию `rustc`, команду запуска, ожидаемый и фактический
 результат. Для воспроизведения используйте вымышленные ID и обезличенный вывод.
 
 ### Лицензия
 
-Лицензия на код Stream Effects пока не выбрана. Условия использования сторонних
-библиотек указаны в их собственных лицензиях.
+Stream Effects распространяется по [лицензии MIT](LICENSE). Код можно использовать,
+изменять и распространять, в том числе в коммерческих проектах. При распространении
+копий или существенных частей кода сохраняйте текст лицензии и уведомление об авторских правах.
