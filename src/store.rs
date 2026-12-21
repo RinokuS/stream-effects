@@ -75,6 +75,14 @@ impl Store {
     }
 
     pub fn admit(&mut self, p: &Purchase) -> Result<Decision, Error> {
+        self.admit_with(p, None)
+    }
+
+    pub(crate) fn admit_with(
+        &mut self,
+        p: &Purchase,
+        points_closed: Option<&str>,
+    ) -> Result<Decision, Error> {
         let kind = p.key.kind.name();
         let resource = p.preset.resource().name();
         let tx = self
@@ -103,13 +111,15 @@ impl Store {
         } else {
             let reason: Option<String> = tx.query_row(
                 "SELECT CASE WHEN stopped THEN 'stopped'
+                 WHEN ?2 = 'points' AND ?3 IS NOT NULL THEN ?3
+                 WHEN ?2 = 'points' AND manual_check THEN 'manual_check'
                  WHEN EXISTS(SELECT 1 FROM operations
                    WHERE resource = ?1 AND phase = 'blocked') THEN 'blocked'
                  WHEN EXISTS(SELECT 1 FROM operations
                    WHERE phase IN ('reserved', 'armed', 'active', 'blocked')
                    AND (?2 = 'points' OR resource = ?1)) THEN 'busy' END
                  FROM session WHERE id = 1",
-                [resource, kind],
+                params![resource, kind, points_closed],
                 |r| r.get(0),
             )?;
             let (decision, phase) = match (p.key.kind, reason.as_deref()) {
@@ -157,12 +167,13 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub(crate) fn require_idle(&self) -> Result<(), Error> {
+    pub(crate) fn require_idle(&self, before_reconcile: bool) -> Result<(), Error> {
         let ready: bool = self.conn.query_row(
-            "SELECT clean_exit AND NOT manual_check AND (stopped OR NOT own_pause)
-             AND NOT EXISTS(SELECT 1 FROM operations WHERE phase != 'done' OR desired IS NOT observed)
+            "SELECT clean_exit AND (?1 OR (NOT manual_check AND (stopped OR NOT own_pause)))
+             AND NOT EXISTS(SELECT 1 FROM operations
+               WHERE phase != 'done' OR (NOT ?1 AND desired IS NOT observed))
              FROM session WHERE id = 1",
-            [],
+            [before_reconcile],
             |r| r.get(0),
         )?;
         if !ready {
@@ -177,21 +188,14 @@ impl Store {
             .query_row("SELECT stopped FROM session WHERE id = 1", [], |r| r.get(0))?)
     }
 
-    pub(crate) fn pause(&mut self, original: bool, stop: bool) -> Result<(), Error> {
+    pub(crate) fn stop(&mut self) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
-        changed_one(tx.execute(
-            "UPDATE session SET stopped = stopped OR ?2,
-             original_pause = ?1 AND NOT own_pause, own_pause = own_pause OR NOT ?1
-             WHERE id = 1",
-            [original, stop],
-        )?)?;
-        if stop {
-            tx.execute(
-                "UPDATE operations SET phase = 'done', review = 1, reason = 'stopped'
-                 WHERE phase = 'waiting' AND kind = 'donation'",
-                [],
-            )?;
-        }
+        changed_one(tx.execute("UPDATE session SET stopped = 1 WHERE id = 1", [])?)?;
+        tx.execute(
+            "UPDATE operations SET phase = 'done', review = 1, reason = 'stopped'
+             WHERE phase = 'waiting' AND kind = 'donation'",
+            [],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -203,13 +207,49 @@ impl Store {
         )
     }
 
-    pub(crate) fn release_pause(&self) -> Result<bool, Error> {
-        Ok(self.conn.execute(
-            "UPDATE session SET own_pause = 0 WHERE id = 1 AND own_pause = 1 AND NOT stopped
-             AND NOT EXISTS(SELECT 1 FROM operations
-               WHERE phase IN ('reserved', 'armed', 'active', 'blocked'))",
+    pub(crate) fn require_check(&self, current: Option<bool>) -> Result<(), Error> {
+        changed_one(self.conn.execute(
+            "UPDATE session SET manual_check = 1,
+             original_pause = CASE WHEN manual_check OR own_pause THEN original_pause ELSE ?1 END
+             WHERE id = 1",
+            [current],
+        )?)
+    }
+
+    pub(crate) fn complete_check(&self) -> Result<(), Error> {
+        changed_one(
+            self.conn
+                .execute("UPDATE session SET manual_check = 0 WHERE id = 1", [])?,
+        )
+    }
+
+    pub(crate) fn sync_pause(&self, current: Option<bool>) -> Result<Option<bool>, Error> {
+        let (required, owned): (bool, bool) = self.conn.query_row(
+            "SELECT stopped OR manual_check OR EXISTS(SELECT 1 FROM operations
+               WHERE phase IN ('reserved', 'armed', 'active', 'blocked')),
+               own_pause AND original_pause IS 0 FROM session WHERE id = 1",
             [],
-        )? == 1)
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if required {
+            if !owned {
+                changed_one(self.conn.execute(
+                    "UPDATE session SET original_pause =
+                       CASE WHEN manual_check AND ?1 IS NOT 0 THEN original_pause ELSE ?1 END,
+                     own_pause = ?1 IS 0 WHERE id = 1",
+                    [current],
+                )?)?;
+            }
+            return Ok(Some(true));
+        }
+        if owned && current.is_some() {
+            changed_one(
+                self.conn
+                    .execute("UPDATE session SET own_pause = 0 WHERE id = 1", [])?,
+            )?;
+            return Ok(Some(false));
+        }
+        Ok(None)
     }
 
     pub(crate) fn arm(&self, key: &Key, snapshot: i32) -> Result<(), Error> {
@@ -341,12 +381,27 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn desired(&self, key: &Key) -> Result<String, Error> {
+    pub(crate) fn unconfirmed(&self) -> Result<Vec<Key>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source, operation_id FROM operations WHERE kind = 'points'
+             AND desired IS NOT NULL AND desired IS NOT observed ORDER BY seq",
+        )?;
+        let keys = stmt.query_map([], |r| {
+            Ok(Key {
+                source: r.get(0)?,
+                kind: Kind::Points,
+                operation_id: r.get(1)?,
+            })
+        })?;
+        Ok(keys.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn desired(&self, key: &Key) -> Result<(String, String), Error> {
         Ok(self.conn.query_row(
-            "SELECT desired FROM operations
+            "SELECT reward_id, desired FROM operations
              WHERE source = ?1 AND kind = 'points' AND operation_id = ?2",
             params![key.source, key.operation_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     }
 

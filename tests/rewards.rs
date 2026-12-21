@@ -173,7 +173,7 @@ fn unsupported_deadline_does_not_change_device() {
 }
 
 #[test]
-fn unsupported_events_are_explicit_errors() {
+fn connection_events_do_not_start_effects() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::default();
     let mut engine = Engine::open(dir.path(), &mut world).unwrap();
@@ -182,11 +182,9 @@ fn unsupported_events_are_explicit_errors() {
         Event::Reconnect,
         Event::ManualCheckComplete,
     ] {
-        assert!(
-            engine
-                .advance_to(Duration::ZERO, &[event], &mut world)
-                .is_err()
-        );
+        engine
+            .advance_to(Duration::ZERO, &[event], &mut world)
+            .unwrap();
     }
     assert_eq!(world.starts, 0);
 }

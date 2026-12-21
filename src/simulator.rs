@@ -1,4 +1,4 @@
-use crate::{Preset, Resource};
+use crate::{Kind, Preset, RawPurchase, Resource};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,15 @@ pub struct World {
     pub restores: usize,
     pub paused: bool,
     pub rewards: HashMap<String, Status>,
+    pub reward_ids: HashMap<String, String>,
+    pub commands: usize,
+    pub unpause_commands: usize,
+    pub disconnected: bool,
+    pub lose_request: bool,
+    pub lose_reply: bool,
+    pub delivery_only: bool,
+    pub list_unavailable: bool,
+    pub pause_unavailable: bool,
     pub stop_before_apply: bool,
     pub partial_apply: Option<Resource>,
     pub fail_verify: Option<Resource>,
@@ -23,6 +32,53 @@ pub struct World {
 }
 
 impl World {
+    pub fn add_reward(&mut self, id: &str, reward_id: &str) {
+        self.reward_ids
+            .entry(id.into())
+            .or_insert_with(|| reward_id.into());
+        self.rewards.entry(id.into()).or_insert(Status::Unfulfilled);
+    }
+
+    pub(crate) fn group_pause(&self) -> Option<bool> {
+        (!self.disconnected && !self.pause_unavailable).then_some(self.paused)
+    }
+
+    pub(crate) fn set_pause(&mut self, paused: bool) {
+        if !self.disconnected {
+            self.paused = paused;
+            self.unpause_commands += usize::from(!paused);
+        }
+    }
+
+    pub(crate) fn pending(&self) -> Option<Vec<RawPurchase>> {
+        if self.disconnected || self.list_unavailable {
+            return None;
+        }
+        let mut pending = Vec::new();
+        for (id, status) in &self.rewards {
+            if *status == Status::Unfulfilled {
+                pending.push(RawPurchase {
+                    source: "twitch-sim".into(),
+                    kind: Kind::Points,
+                    operation_id: id.clone(),
+                    reward_id: self.reward_ids.get(id).cloned(),
+                    preset: None,
+                    text: String::new(),
+                    transport_id: String::new(),
+                });
+            }
+        }
+        pending.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        Some(pending)
+    }
+
+    pub(crate) fn status(&self, id: &str, reward_id: &str) -> Option<Status> {
+        if self.disconnected || self.reward_ids.get(id)? != reward_id {
+            return None;
+        }
+        self.rewards.get(id).copied()
+    }
+
     pub(crate) fn read(&self, resource: Resource) -> i32 {
         match resource {
             Resource::Screen => self.screen,
@@ -70,8 +126,20 @@ impl World {
     }
 
     pub(crate) fn send(&mut self, id: &str, target: Status) {
+        if self.disconnected {
+            return;
+        }
+        self.commands += 1;
+        if std::mem::take(&mut self.lose_request) {
+            self.disconnected = true;
+            return;
+        }
+        if std::mem::take(&mut self.delivery_only) {
+            return;
+        }
         if let Some(status @ Status::Unfulfilled) = self.rewards.get_mut(id) {
             *status = target;
         }
+        self.disconnected = std::mem::take(&mut self.lose_reply);
     }
 }

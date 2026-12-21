@@ -366,8 +366,10 @@ fn confirmation_error_does_not_skip_other_restore_at_deadline_or_stop() {
             .unwrap_err();
         assert!(error.to_string().contains("не совпадает"), "{error}");
         assert_eq!((world.screen, world.mouse, world.restores), (0, 0, 2));
-        assert_eq!(world.paused, stop);
+        assert!(world.paused);
         let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        assert_row(&db, "SELECT manual_check FROM session");
+        assert_eq!(engine.stopped().unwrap(), stop);
         assert_row(
             &db,
             "SELECT phase = 'done' AND elapsed_ms = 10000

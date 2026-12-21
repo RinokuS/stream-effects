@@ -1,6 +1,6 @@
 use crate::executor::{Running, restore};
 use crate::{
-    Decision, Error, Event, Key, Kind, Purchase, Resource, Review, Status, Store, World, normalize,
+    Decision, Error, Event, Key, Kind, Purchase, Resource, Review, Store, World, normalize,
     platform,
 };
 use std::path::Path;
@@ -21,19 +21,17 @@ pub struct Engine {
 
 impl Engine {
     pub fn open(dir: &Path, world: &mut World) -> Result<Self, Error> {
-        let mut store = Store::open(dir)?;
-        store.require_idle()?;
-        if store.stopped()? {
-            store.pause(world.paused, true)?;
-            world.paused = true;
-        }
-        Ok(Self {
+        let store = Store::open(dir)?;
+        store.require_idle(true)?;
+        let mut engine = Self {
             store,
             now: Duration::ZERO,
             running: Vec::new(),
             closed: false,
             log: Vec::new(),
-        })
+        };
+        engine.reconcile(world)?;
+        Ok(engine)
     }
 
     pub fn stopped(&self) -> Result<bool, Error> {
@@ -90,7 +88,7 @@ impl Engine {
                 Event::Resume => {
                     if !batch.stop {
                         self.store.resume()?;
-                        self.release_pause(world)?;
+                        self.sync_pause(world)?;
                     }
                     continue;
                 }
@@ -99,10 +97,21 @@ impl Engine {
                     continue;
                 }
                 Event::Purchase(raw) => raw,
-                _ => {
-                    batch
-                        .error
-                        .get_or_insert_with(|| "Событие пока не поддерживается".into());
+                Event::Disconnect => {
+                    world.disconnected = true;
+                    self.log.push("Связь с платформой потеряна".into());
+                    continue;
+                }
+                Event::Reconnect => {
+                    world.disconnected = false;
+                    if let Some(error) = self.reconcile(world)? {
+                        batch.error.get_or_insert(error);
+                    }
+                    continue;
+                }
+                Event::ManualCheckComplete => {
+                    self.store.complete_check()?;
+                    self.sync_pause(world)?;
                     continue;
                 }
             };
@@ -120,7 +129,9 @@ impl Engine {
                 batch.error.get_or_insert(error);
                 continue;
             }
-            let decision = self.store.admit(&p)?;
+            let decision = self
+                .store
+                .admit_with(&p, world.disconnected.then_some("offline"))?;
             match decision {
                 Decision::Duplicate | Decision::Waiting | Decision::Review => continue,
                 Decision::Conflict => {
@@ -131,18 +142,14 @@ impl Engine {
                 }
                 Decision::Reserved | Decision::Canceled => {}
             }
-            if p.key.kind == Kind::Points {
-                world
-                    .rewards
-                    .entry(p.key.operation_id.clone())
-                    .or_insert(Status::Unfulfilled);
+            if let Some(reward_id) = &p.reward_id {
+                world.add_reward(&p.key.operation_id, reward_id);
             }
             if decision == Decision::Canceled {
-                self.confirm(world, &p.key, &mut batch);
+                self.confirm(world, &p.key, &mut batch)?;
                 continue;
             }
-            self.store.pause(world.paused, false)?;
-            world.paused = true;
+            self.sync_pause(world)?;
             self.start(p, world, &mut batch)?;
         }
         batch.error.map_or(Ok(()), Err)
@@ -163,7 +170,7 @@ impl Engine {
                 Err(error) => {
                     if p.key.kind == Kind::Donation {
                         self.store.review_unstarted(p.preset.resource())?;
-                        self.release_pause(world)?;
+                        self.sync_pause(world)?;
                     }
                     if invalid_deadline {
                         batch.error.get_or_insert(error);
@@ -195,11 +202,11 @@ impl Engine {
 
     fn stop(&mut self, world: &mut World, batch: &mut Batch) -> Result<(), Error> {
         batch.stop = true;
-        let mut result = self.store.pause(world.paused, true);
-        world.paused = true;
+        let mut result = self.store.stop().and_then(|_| self.sync_pause(world));
         // Ошибки записи и подтверждения не должны мешать остальным откатам.
         if result.is_err() {
             self.closed = true;
+            world.set_pause(true);
         }
         for running in std::mem::take(&mut self.running) {
             result = result.and(
@@ -218,10 +225,11 @@ impl Engine {
         batch: &mut Batch,
     ) -> Result<Option<Purchase>, Error> {
         let (key, blocked, next) = running.finish(&mut self.store, world, self.now, reason)?;
-        self.report_restore(world, &key, blocked)?;
+        self.report_restore(&key, blocked);
         if key.kind == Kind::Points {
-            self.confirm(world, &key, batch);
+            self.confirm(world, &key, batch)?;
         }
+        self.sync_pause(world)?;
         Ok(next)
     }
 
@@ -231,26 +239,51 @@ impl Engine {
             if !blocked {
                 self.store.unblock(&key)?;
             }
-            self.report_restore(world, &key, blocked)?;
+            self.report_restore(&key, blocked);
+            self.sync_pause(world)?;
         }
         Ok(())
     }
 
-    fn report_restore(&mut self, world: &mut World, key: &Key, blocked: bool) -> Result<(), Error> {
+    fn report_restore(&mut self, key: &Key, blocked: bool) {
         if blocked {
             self.record(key, "blocked: не удалось восстановить ресурс");
         } else {
             self.record(key, "restored");
-            self.release_pause(world)?;
+        }
+    }
+
+    fn sync_pause(&mut self, world: &mut World) -> Result<(), Error> {
+        if self.closed || world.disconnected {
+            return Ok(());
+        }
+        let current = world.group_pause();
+        if current.is_none() {
+            self.require_check(world, "Исходная пауза группы неизвестна")?;
+        }
+        if let Some(paused) = self.store.sync_pause(current)? {
+            world.set_pause(paused);
         }
         Ok(())
     }
 
-    fn release_pause(&self, world: &mut World) -> Result<(), Error> {
-        if !self.closed && self.store.release_pause()? {
-            world.paused = false;
-        }
+    fn require_check(&mut self, world: &World, error: impl std::fmt::Display) -> Result<(), Error> {
+        self.store.require_check(world.group_pause())?;
+        self.log.push(format!("{error}: нужна ручная сверка"));
         Ok(())
+    }
+
+    fn reconcile(&mut self, world: &mut World) -> Result<Option<Error>, Error> {
+        let error = match platform::reconcile(&mut self.store, world) {
+            Ok(()) => None,
+            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+            Err(error) => {
+                self.require_check(world, &error)?;
+                Some(error)
+            }
+        };
+        self.sync_pause(world)?;
+        Ok(error)
     }
 
     fn record(&mut self, key: &Key, result: &str) {
@@ -262,17 +295,21 @@ impl Engine {
         ));
     }
 
-    fn confirm(&mut self, world: &mut World, key: &Key, batch: &mut Batch) {
+    fn confirm(&mut self, world: &mut World, key: &Key, batch: &mut Batch) -> Result<(), Error> {
         match platform::deliver(&self.store, world, key) {
-            Ok(status) => self.record(key, &format!("{status} confirmed")),
+            Ok(Some(status)) => self.record(key, &format!("{status} confirmed")),
+            Ok(None) => self.record(key, "нет связи, ожидается сверка"),
             Err(error) => {
+                self.require_check(world, &error)?;
+                self.sync_pause(world)?;
                 batch.error.get_or_insert(error);
             }
         }
+        Ok(())
     }
 
     pub fn shutdown(&mut self, _: &mut World) -> Result<(), Error> {
-        self.store.require_idle()?;
+        self.store.require_idle(false)?;
         self.closed = true;
         Ok(())
     }
