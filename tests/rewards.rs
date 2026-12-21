@@ -51,6 +51,56 @@ fn one_winner() {
 }
 
 #[test]
+fn late_final_rewards_are_recorded_without_effect_or_platform_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    for (id, status) in [("c", Status::Canceled), ("f", Status::Fulfilled)] {
+        world.add_reward(id, "reward-blur");
+        world.rewards.insert(id.into(), status);
+    }
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    let events = [reward("c", "reward-blur"), reward("f", "reward-blur")];
+    engine
+        .advance_to(Duration::ZERO, &events, &mut world)
+        .unwrap_err();
+    assert_eq!((world.starts, world.commands), (0, 0));
+    assert_eq!(world.rewards["c"], Status::Canceled);
+    assert_eq!(world.rewards["f"], Status::Fulfilled);
+    assert!(engine.manual_check().unwrap());
+    let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    assert_row(
+        &db,
+        "SELECT count(*) = 2 FROM operations WHERE phase = 'done' AND snapshot IS NULL
+         AND desired = 'CANCELED' AND observed = CASE operation_id WHEN 'c' THEN 'CANCELED' ELSE 'FULFILLED' END",
+    );
+    engine
+        .advance_to(Duration::ZERO, &[Event::ManualCheckComplete], &mut world)
+        .unwrap();
+    let mut empty = World::default();
+    engine
+        .advance_to(Duration::ZERO, &events, &mut empty)
+        .unwrap();
+    assert_eq!((empty.starts, empty.commands), (0, 0));
+    assert!(empty.rewards.is_empty());
+}
+
+#[test]
+fn mismatched_platform_reward_is_not_applied_or_canceled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    world.add_reward("other", "foreign");
+    let events = [reward("other", "reward-blur")];
+    engine
+        .advance_to(Duration::ZERO, &events, &mut world)
+        .unwrap_err();
+    assert_eq!((world.starts, world.commands), (0, 0));
+    assert_eq!(world.reward_ids["other"], "foreign");
+    assert_eq!(world.rewards["other"], Status::Unfulfilled);
+    assert!(engine.manual_check().unwrap());
+}
+
+#[test]
 fn invalid_purchase_does_not_skip_later_rewards() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::default();
@@ -170,6 +220,25 @@ fn unsupported_deadline_does_not_change_device() {
     );
     assert_eq!(world.starts, 0);
     assert!(!world.paused);
+    assert_eq!(world.rewards.get("r1"), Some(&Status::Canceled));
+    let events = [
+        reward("r1", "reward-blur"),
+        reward("r2", "reward-blur"),
+        Event::Stop,
+    ];
+    engine
+        .advance_to(Duration::MAX, &events, &mut world)
+        .unwrap();
+    assert_eq!(world.rewards["r2"], Status::Canceled);
+    assert_eq!((world.starts, world.commands), (0, 2));
+    assert!(world.paused);
+    let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    assert_row(
+        &db,
+        "SELECT count(*) = 2 FROM operations WHERE phase = 'done' AND snapshot IS NULL
+         AND desired = 'CANCELED' AND observed = 'CANCELED'
+         AND reason = CASE operation_id WHEN 'r1' THEN 'start_failed' ELSE 'stopped' END",
+    );
 }
 
 #[test]

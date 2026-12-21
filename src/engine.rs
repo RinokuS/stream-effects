@@ -1,8 +1,9 @@
 use crate::executor::{Running, restore};
 use crate::{
-    Decision, Error, Event, Key, Kind, Purchase, Resource, Review, Store, World, journal,
+    Decision, Error, Event, Key, Kind, Purchase, Resource, Review, Status, Store, World, journal,
     normalize, platform, recovery,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ pub struct Engine {
     store: Store,
     now: Duration,
     running: Vec<Running>,
+    blocked: HashMap<Resource, (Key, i32)>,
     dir: PathBuf,
     session: Session,
     pub log: Vec<String>,
@@ -29,19 +31,21 @@ pub struct Engine {
 
 impl Engine {
     pub fn open(dir: &Path, world: &mut World) -> Result<Self, Error> {
-        let mut store = Store::open(dir)?;
-        recovery::recover(&mut store, world)?;
+        let mut store = Store::open_for_recovery(dir)?;
+        recovery::recover(&mut store, world).inspect_err(|_| world.set_pause(true))?;
         let mut engine = Self {
             store,
             now: Duration::ZERO,
             running: Vec::new(),
+            blocked: HashMap::new(),
             dir: dir.into(),
             session: Session::Open,
             log: Vec::new(),
         };
         for resource in [Resource::Screen, Resource::Mouse] {
-            if let Some((key, _)) = engine.store.blocked(resource)? {
+            if let Some((key, snapshot)) = engine.store.blocked(resource)? {
                 engine.report_restore(&key, true);
+                engine.blocked.insert(resource, (key, snapshot));
             }
         }
         engine.import_payments()?;
@@ -90,20 +94,23 @@ impl Engine {
         if t < self.now {
             return Err("Нельзя перемещать время назад".into());
         }
+        if matches!(self.session, Session::StorageFailure) {
+            self.now = t;
+            self.process_without_store(events, world)?;
+            if !events.is_empty() && events.iter().all(|e| matches!(e, Event::RetryRestore(_))) {
+                return Ok(());
+            }
+            return Err("Хранилище недоступно до перезапуска".into());
+        }
         let mut batch = Batch {
             stop: events.iter().any(|e| matches!(e, Event::Stop)),
             error: None,
             processed: 0,
         };
-        let result = if matches!(self.session, Session::StorageFailure) {
-            Err("Хранилище недоступно до перезапуска".into())
-        } else {
-            self.process(t, events, world, &mut batch)
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.process(t, events, world, &mut batch) {
             self.now = t;
             self.storage_failure(world, &error);
-            self.backup(&events[batch.processed..])?;
+            self.process_without_store(&events[batch.processed..], world)?;
             return Err(error);
         }
         batch.error.map_or(Ok(()), Err)
@@ -113,13 +120,17 @@ impl Engine {
         self.session = Session::StorageFailure;
         world.set_pause(true);
         for running in std::mem::take(&mut self.running) {
-            let (key, _, blocked) = running.rollback(world);
-            self.report_restore(&key, blocked);
+            self.rollback(running, world);
         }
         self.log.push(format!("Приём закрыт: {error}"));
     }
 
-    fn backup(&mut self, events: &[Event]) -> Result<(), Error> {
+    fn process_without_store(&mut self, events: &[Event], world: &mut World) -> Result<(), Error> {
+        for event in events {
+            if let Event::RetryRestore(resource) = event {
+                self.retry_restore(world, *resource)?;
+            }
+        }
         let mut failed = false;
         for event in events {
             let Event::Purchase(raw) = event else {
@@ -211,34 +222,44 @@ impl Engine {
                 Ok(Some(p)) => p,
                 Ok(None) => continue,
                 Err(error) => {
+                    let key = Key {
+                        source: raw.source.clone(),
+                        kind: raw.kind,
+                        operation_id: raw.operation_id.clone(),
+                    };
+                    self.record(&key, &error.to_string());
                     batch.error.get_or_insert(error);
                     continue;
                 }
             };
-            if p.key.kind == Kind::Points {
-                if let Err(error) = Running::deadline(self.now, p.preset) {
-                    batch.error.get_or_insert(error);
-                    continue;
+            let mut closed = world.disconnected.then_some("offline");
+            let mut new_reward = None;
+            if let Some(reward_id) = &p.reward_id {
+                let id = &p.key.operation_id;
+                if !world.knows_reward(id) {
+                    new_reward = Some(reward_id);
+                } else if !world.disconnected
+                    && world.status(id, reward_id) != Some(Status::Unfulfilled)
+                {
+                    closed = Some("reward_unavailable");
                 }
                 if world.group_pause().is_none() {
                     self.sync_pause(world)?;
                 }
             }
-            let decision = self
-                .store
-                .admit_with(&p, world.disconnected.then_some("offline"))?;
+            let decision = self.store.admit_with(&p, closed)?;
             batch.processed += 1;
             match decision {
                 Decision::Duplicate | Decision::Waiting | Decision::Review => continue,
                 Decision::Conflict => {
-                    batch
-                        .error
-                        .get_or_insert_with(|| "Данные повторной заявки отличаются".into());
+                    let message = "Данные повторной заявки отличаются";
+                    self.record(&p.key, message);
+                    batch.error.get_or_insert_with(|| message.into());
                     continue;
                 }
                 Decision::Reserved | Decision::Canceled => {}
             }
-            if let Some(reward_id) = &p.reward_id {
+            if let Some(reward_id) = new_reward {
                 world.add_reward(&p.key.operation_id, reward_id);
             }
             if decision == Decision::Canceled {
@@ -264,13 +285,16 @@ impl Engine {
             let running = match deadline.and_then(|t| Running::arm(&self.store, world, &p, t)) {
                 Ok(running) => running,
                 Err(error) => {
-                    if p.key.kind == Kind::Donation {
-                        self.store.review_unstarted(p.preset.resource())?;
+                    if invalid_deadline || p.key.kind == Kind::Donation {
+                        self.store.fail_start(p.preset.resource())?;
                     }
                     if invalid_deadline {
-                        self.sync_pause(world)?;
+                        self.record(&p.key, &error.to_string());
                         batch.error.get_or_insert(error);
-                        return Ok(());
+                        if p.key.kind == Kind::Points {
+                            self.confirm(world, &p.key, batch)?;
+                        }
+                        return self.sync_pause(world);
                     }
                     return Err(error);
                 }
@@ -306,6 +330,16 @@ impl Engine {
         Ok(())
     }
 
+    fn rollback(&mut self, running: Running, world: &mut World) -> (Key, Resource, bool) {
+        let (key, resource, pending) = running.rollback(world);
+        self.report_restore(&key, pending.is_some());
+        // Сохранить снимок до попытки записи итога: сама запись тоже может отказать.
+        if let Some(snapshot) = pending {
+            self.blocked.insert(resource, (key.clone(), snapshot));
+        }
+        (key, resource, pending.is_some())
+    }
+
     fn finish(
         &mut self,
         running: Running,
@@ -313,8 +347,7 @@ impl Engine {
         reason: Option<&str>,
         batch: &mut Batch,
     ) -> Result<Option<Purchase>, Error> {
-        let (key, resource, blocked) = running.rollback(world);
-        self.report_restore(&key, blocked);
+        let (key, resource, blocked) = self.rollback(running, world);
         let next = self
             .store
             .finish(&key, resource, self.now, reason, blocked)?;
@@ -328,13 +361,17 @@ impl Engine {
     }
 
     fn retry_restore(&mut self, world: &mut World, resource: Resource) -> Result<(), Error> {
-        if let Some((key, snapshot)) = self.store.blocked(resource)? {
+        if let Some((key, snapshot)) = self.blocked.remove(&resource) {
             let blocked = restore(world, resource, snapshot).is_err();
-            if !blocked {
+            self.report_restore(&key, blocked);
+            if blocked {
+                self.blocked.insert(resource, (key, snapshot));
+            } else if matches!(self.session, Session::Open) {
                 self.store.unblock(&key)?;
             }
-            self.report_restore(&key, blocked);
-            self.sync_pause(world)?;
+            if matches!(self.session, Session::Open) {
+                self.sync_pause(world)?;
+            }
         }
         Ok(())
     }

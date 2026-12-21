@@ -27,6 +27,39 @@ fn seconds(db: &Connection, sql: &str) -> Vec<i64> {
 }
 
 #[test]
+fn each_batch_issue_is_logged_with_its_escaped_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    let events = [
+        donation("bad\t", "unknown"),
+        donation("a\n", "blur"),
+        donation("b\x1b", "blur"),
+        donation("a\n", "sensitivity"),
+        donation("b\x1b", "sensitivity"),
+    ];
+    engine
+        .advance_to(Duration::ZERO, &events, &mut world)
+        .unwrap_err();
+    assert_eq!(world.starts, 1);
+    for key in [r"donation:bad\t", r"donation:a\n", r"donation:b\u{1b}"] {
+        assert!(
+            engine
+                .log
+                .iter()
+                .any(|line| line.contains(key) && !line.contains("started")),
+            "{key}"
+        );
+    }
+    assert!(
+        engine
+            .log
+            .iter()
+            .all(|line| !line.contains(char::is_control))
+    );
+}
+
+#[test]
 fn independent_deadlines() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::default();
@@ -185,6 +218,7 @@ fn blocked_resource_drains_only_its_queue_and_retry_keeps_review() {
         .unwrap();
     assert_eq!(world.starts, 3);
     assert_eq!(world.mouse, 80);
+    assert_eq!(engine.reviews().unwrap()[0].elapsed_ms, None);
     let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
     assert_row(
         &db,
@@ -210,6 +244,7 @@ fn blocked_resource_drains_only_its_queue_and_retry_keeps_review() {
         .unwrap();
     assert!(!world.paused);
     assert_eq!((world.screen, world.mouse), (0, 0));
+    assert_eq!(engine.reviews().unwrap()[0].elapsed_ms, None);
     assert_row(
         &db,
         "SELECT count(*) = 3 FROM operations WHERE resource = 'screen'

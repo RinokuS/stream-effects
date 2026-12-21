@@ -32,6 +32,10 @@ pub struct World {
 }
 
 impl World {
+    pub(crate) fn knows_reward(&self, id: &str) -> bool {
+        self.reward_ids.contains_key(id) || self.rewards.contains_key(id)
+    }
+
     pub fn add_reward(&mut self, id: &str, reward_id: &str) {
         self.reward_ids
             .entry(id.into())

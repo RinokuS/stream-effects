@@ -50,6 +50,19 @@ pub(crate) fn require_finished(conn: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
+fn require_no_unstarted(conn: &Connection, resource: Option<Resource>) -> Result<(), Error> {
+    let pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE phase IN ('waiting', 'reserved')
+         AND (?1 IS NULL OR resource = ?1))",
+        [resource.map(Resource::name)],
+        |r| r.get(0),
+    )?;
+    if pending {
+        return Err("Не удалось обработать очередь покупок".into());
+    }
+    Ok(())
+}
+
 fn donation_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<Key> {
     Ok(Key {
         source: row.get(0)?,
@@ -65,6 +78,17 @@ pub struct Store {
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, Error> {
+        let store = Self::open_for_recovery(dir)?;
+        store.conn.query_row(
+            "SELECT clean_exit FROM session WHERE id = 1",
+            [],
+            |_| Ok(()),
+        )?;
+        Ok(store)
+    }
+
+    // Engine проверяет session в begin_session после возврата читаемых снимков.
+    pub(crate) fn open_for_recovery(dir: &Path) -> Result<Self, Error> {
         fs::create_dir_all(dir)?;
         let lock_path = dir.join("instance.lock");
         let (lock, new_instance) = match fs::File::create_new(&lock_path) {
@@ -87,13 +111,7 @@ impl Store {
         };
         let tx = store.conn.transaction()?;
         if existing {
-            // Потеря истории или сеанса не должна выглядеть как первый запуск.
             tx.prepare("SELECT seq FROM operations")?;
-            tx.query_row(
-                "SELECT clean_exit FROM session WHERE id = 1",
-                [],
-                |_| Ok(()),
-            )?;
         } else {
             tx.execute_batch(include_str!("schema.sql"))?;
         }
@@ -267,6 +285,7 @@ impl Store {
              WHERE phase = 'waiting' AND kind = 'donation'",
             [],
         )?;
+        require_no_unstarted(&tx, None)?;
         tx.commit()?;
         Ok(())
     }
@@ -344,12 +363,17 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn review_unstarted(&self, resource: Resource) -> Result<(), Error> {
-        self.conn.execute(
-            "UPDATE operations SET phase = 'done', review = 1, reason = 'start_failed'
-             WHERE phase IN ('reserved', 'waiting') AND kind = 'donation' AND resource = ?1",
+    pub(crate) fn fail_start(&mut self, resource: Resource) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE operations SET phase = 'done', reason = 'start_failed',
+             review = CASE WHEN kind = 'donation' THEN 1 END,
+             desired = CASE WHEN kind = 'points' THEN 'CANCELED' END
+             WHERE phase IN ('reserved', 'waiting') AND resource = ?1",
             [resource.name()],
         )?;
+        require_no_unstarted(&tx, Some(resource))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -368,7 +392,7 @@ impl Store {
              desired = CASE WHEN kind = 'donation' THEN NULL
                        WHEN ?6 IS NULL THEN 'FULFILLED' ELSE 'CANCELED' END,
              review = CASE WHEN kind = 'donation' THEN ?6 IS NOT NULL END,
-             ended_ms = ?4, elapsed_ms = ?4 - started_ms
+             ended_ms = ?4, elapsed_ms = CASE WHEN ?5 = 'done' THEN ?4 - started_ms END
              WHERE source = ?1 AND kind = ?2 AND operation_id = ?3
              AND (phase = 'active' OR (phase = 'armed' AND ?6 IS NOT NULL))",
             params![
@@ -415,6 +439,9 @@ impl Store {
             )
             .optional()?
         };
+        if next.is_none() {
+            require_no_unstarted(&tx, Some(resource))?;
+        }
         tx.commit()?;
         Ok(next)
     }

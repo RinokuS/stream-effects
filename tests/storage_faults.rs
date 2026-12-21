@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 use std::fs;
 use std::time::Duration;
-use stream_effects::{Engine, Event, Kind, RawPurchase, Status, World};
+use stream_effects::{Engine, Event, Kind, RawPurchase, Resource, Status, World};
 
 mod common;
 use common::{assert_row, reward};
@@ -22,6 +22,84 @@ fn payment(id: &str, preset: &str) -> Event {
         text: "private-message".into(),
         transport_id: "private-transport".into(),
     })
+}
+
+#[test]
+fn retry_after_failed_stop_or_finish_uses_memory_and_keeps_admission_closed() {
+    for failure in [
+        "session WHEN NEW.stopped",
+        "operations WHEN NEW.phase = 'blocked'",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = World {
+            screen: 37,
+            fail_restore: Some(Resource::Screen),
+            ..World::default()
+        };
+        let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+        engine
+            .advance_to(NOW, &[reward("r", "reward-blur")], &mut world)
+            .unwrap();
+        let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject BEFORE UPDATE ON {failure}
+             BEGIN SELECT RAISE(ABORT, 'write'); END;"
+        ))
+        .unwrap();
+        engine
+            .advance_to(END, &[Event::Stop, payment("a", "blur")], &mut world)
+            .unwrap_err();
+        assert_eq!((world.screen, world.restores), (1, 0));
+        let retry = Event::RetryRestore(Resource::Screen);
+        engine
+            .advance_to(END, &[retry.clone(), payment("b", "blur")], &mut world)
+            .unwrap_err();
+        world.fail_restore = None;
+        engine
+            .advance_to(END, &[Event::RetryRestore(Resource::Mouse)], &mut world)
+            .unwrap();
+        assert_eq!(world.screen, 1);
+        engine
+            .advance_to(END, &[retry.clone(), retry], &mut world)
+            .unwrap();
+        assert_eq!((world.screen, world.restores), (37, 1));
+        engine
+            .advance_to(END, &[Event::Resume, payment("c", "blur")], &mut world)
+            .unwrap_err();
+        assert!(world.paused && engine.stopped().unwrap());
+        assert_eq!((world.commands, world.starts), (0, 1));
+        db.execute_batch("DROP TRIGGER reject").unwrap();
+        drop(engine);
+        let engine = Engine::open(dir.path(), &mut world).unwrap();
+        assert_eq!(engine.reviews().unwrap().len(), 3);
+        assert_eq!(world.rewards["r"], Status::Canceled);
+        assert_eq!((world.starts, world.restores), (1, 1));
+    }
+}
+
+#[test]
+fn retry_in_the_failing_batch_still_restores_a_previously_blocked_resource() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World {
+        fail_restore: Some(Resource::Screen),
+        ..World::default()
+    };
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    engine
+        .advance_to(NOW, &[payment("active", "blur")], &mut world)
+        .unwrap();
+    engine.advance_to(END, &[], &mut world).unwrap();
+    world.fail_restore = None;
+    let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    db.execute_batch(REJECT).unwrap();
+    let events = [
+        payment("late", "blur"),
+        Event::RetryRestore(Resource::Screen),
+    ];
+    engine.advance_to(END, &events, &mut world).unwrap_err();
+    assert_eq!((world.screen, world.restores), (0, 1));
+    assert!(engine.stopped().unwrap() && world.paused);
+    assert!(dir.path().join("payments.jsonl").exists());
 }
 
 #[test]
@@ -302,6 +380,7 @@ fn failed_start_never_reopens_group() {
 #[test]
 fn rejected_session_write_still_restores_both_resources() {
     for failure in [
+        "DELETE FROM session;",
         "CREATE TRIGGER reject_session BEFORE UPDATE ON session
          BEGIN SELECT RAISE(ABORT, 'session'); END;",
         // Старая схема доступна для чтения, ALTER TABLE невозможен.
@@ -325,7 +404,9 @@ fn rejected_session_write_still_restores_both_resources() {
         drop(engine);
         let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
         db.execute_batch(failure).unwrap();
+        world.paused = false;
         assert!(Engine::open(dir.path(), &mut world).is_err());
+        assert!(world.paused);
         assert_eq!((world.screen, world.mouse, world.restores), (5, 37, 2));
         assert_eq!((world.commands, world.starts), (0, 2));
         assert_row(
@@ -333,6 +414,78 @@ fn rejected_session_write_still_restores_both_resources() {
             "SELECT count(*) = 2 FROM operations WHERE phase = 'active'",
         );
     }
+}
+
+#[test]
+fn ignored_queue_transition_closes_admission_until_recovery() {
+    for action in ["stop", "blocked", "promote"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = World::default();
+        let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+        let events = [payment("active", "blur"), payment("waiting", "blur")];
+        engine.advance_to(NOW, &events, &mut world).unwrap();
+        let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER skip_waiting BEFORE UPDATE ON operations
+             WHEN OLD.phase = 'waiting' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        world.fail_restore = (action == "blocked").then_some(Resource::Screen);
+        let events = if action == "stop" {
+            &[Event::Stop][..]
+        } else {
+            &[]
+        };
+        engine.advance_to(END, events, &mut world).unwrap_err();
+        assert!(world.paused && engine.stopped().unwrap());
+        assert_row(&db, "SELECT NOT stopped FROM session");
+        assert_row(
+            &db,
+            "SELECT phase = 'active' FROM operations WHERE operation_id = 'active'",
+        );
+        db.execute_batch("DROP TRIGGER skip_waiting").unwrap();
+        world.fail_restore = None;
+        engine
+            .advance_to(END, &[Event::Resume], &mut world)
+            .unwrap_err();
+        drop(engine);
+        let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+        assert_eq!(engine.reviews().unwrap().len(), 2);
+        let events = [
+            Event::ManualCheckComplete,
+            Event::Resume,
+            payment("fresh", "blur"),
+        ];
+        engine.advance_to(NOW, &events, &mut world).unwrap();
+        engine.advance_to(END, &[], &mut world).unwrap();
+        assert_eq!((world.starts, world.restores), (2, 2));
+    }
+}
+
+#[test]
+fn ignored_unstarted_payment_aborts_the_whole_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    let end = Duration::from_millis(i64::MAX as u64);
+    let events = [
+        payment("active", "blur"),
+        payment("next", "blur"),
+        payment("last", "blur"),
+    ];
+    engine.advance_to(end - END, &events, &mut world).unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER skip_waiting BEFORE UPDATE ON operations
+         WHEN OLD.phase = 'waiting' AND NEW.phase = 'done' BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    engine.advance_to(end, &[], &mut world).unwrap_err();
+    assert!(engine.stopped().unwrap() && world.paused);
+    assert_row(
+        &db,
+        "SELECT count(*) = 2 FROM operations WHERE phase IN ('reserved', 'waiting')",
+    );
 }
 
 #[test]

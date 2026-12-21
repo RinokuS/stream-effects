@@ -43,10 +43,10 @@ impl Running {
         Ok(())
     }
 
-    pub fn rollback(self, world: &mut World) -> (Key, Resource, bool) {
+    pub fn rollback(self, world: &mut World) -> (Key, Resource, Option<i32>) {
         let resource = self.preset.resource();
         let blocked = restore(world, resource, self.snapshot).is_err();
-        (self.key, resource, blocked)
+        (self.key, resource, blocked.then_some(self.snapshot))
     }
 }
 
