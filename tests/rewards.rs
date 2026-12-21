@@ -26,13 +26,18 @@ fn one_winner() {
     let mut world = World::default();
     let mut engine = Engine::open(dir.path(), &mut world).unwrap();
     let first = reward("r1", "reward-blur");
+    let changed = reward("r1", "reward-sensitivity");
     let second = reward("r2", "reward-sensitivity");
     engine
-        .advance_to(Duration::ZERO, &[first.clone(), second], &mut world)
-        .unwrap();
+        .advance_to(
+            Duration::ZERO,
+            &[first.clone(), changed, second],
+            &mut world,
+        )
+        .unwrap_err();
     assert_eq!(world.starts, 1);
     assert!(world.paused);
-    assert_eq!(world.rewards["r2"], Status::Canceled);
+    assert_eq!(world.rewards.get("r2"), Some(&Status::Canceled));
     assert_eq!(world.rewards["r1"], Status::Unfulfilled);
     let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
     assert_row(
@@ -44,12 +49,6 @@ fn one_winner() {
     engine
         .advance_to(Duration::ZERO, &[first], &mut world)
         .unwrap();
-    let changed = reward("r1", "reward-sensitivity");
-    assert!(
-        engine
-            .advance_to(Duration::ZERO, &[changed], &mut world)
-            .is_err()
-    );
     assert_eq!(world.rewards["r1"], Status::Unfulfilled);
     engine
         .advance_to(Duration::from_secs(13), &[], &mut world)
@@ -64,6 +63,24 @@ fn one_winner() {
          FROM operations WHERE operation_id = 'r1'",
     );
     assert!(engine.advance_to(Duration::ZERO, &[], &mut world).is_err());
+}
+
+#[test]
+fn invalid_purchase_does_not_skip_later_rewards() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    let events = [
+        reward("", "reward-blur"),
+        reward("r1", "reward-blur"),
+        reward("r2", "reward-sensitivity"),
+    ];
+    engine
+        .advance_to(Duration::ZERO, &events, &mut world)
+        .unwrap_err();
+    assert_eq!(world.starts, 1);
+    assert_eq!(world.rewards["r1"], Status::Unfulfilled);
+    assert_eq!(world.rewards["r2"], Status::Canceled);
 }
 
 #[test]
@@ -138,11 +155,16 @@ fn no_application_without_a_committed_snapshot() {
          WHEN NEW.phase = 'armed' BEGIN SELECT RAISE(ABORT, 'snapshot'); END;",
     )
     .unwrap();
-    assert!(
-        engine
-            .advance_to(Duration::ZERO, &[reward("r1", "reward-blur")], &mut world)
-            .is_err()
-    );
+    let events = [
+        reward("", "reward-blur"),
+        reward("r1", "reward-blur"),
+        reward("r2", "reward-sensitivity"),
+    ];
+    let error = engine
+        .advance_to(Duration::ZERO, &events, &mut world)
+        .unwrap_err();
+    assert!(error.is::<rusqlite::Error>(), "{error}");
+    assert!(!world.rewards.contains_key("r2"));
     assert_eq!(world.starts, 0);
     assert!(world.paused);
     assert_row(

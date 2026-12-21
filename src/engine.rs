@@ -57,18 +57,28 @@ impl Engine {
             self.confirm(world, &key)?;
         }
         self.now = t;
+        let mut purchase_error = None;
         for event in events {
             let Event::Purchase(raw) = event else {
                 unreachable!()
             };
-            let Some(p) = normalize(raw.clone())? else {
-                continue;
+            let p = match normalize(raw.clone()) {
+                Ok(Some(p)) => p,
+                Ok(None) => continue,
+                Err(error) => {
+                    purchase_error.get_or_insert(error);
+                    continue;
+                }
             };
             let deadline = Running::deadline(self.now, p.preset)?;
             let decision = self.store.admit(&p)?;
             match decision {
                 Decision::Duplicate => continue,
-                Decision::Conflict => return Err("Данные повторной заявки отличаются".into()),
+                Decision::Conflict => {
+                    purchase_error
+                        .get_or_insert_with(|| "Данные повторной заявки отличаются".into());
+                    continue;
+                }
                 Decision::Waiting | Decision::Review => {
                     return Err("Неожиданное решение для награды".into());
                 }
@@ -89,7 +99,7 @@ impl Engine {
             self.record(&running.key, &format!("{} started", preset.name()));
             self.running = Some(running);
         }
-        Ok(())
+        purchase_error.map_or(Ok(()), Err)
     }
 
     fn record(&mut self, key: &Key, result: &str) {
