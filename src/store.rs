@@ -1,7 +1,24 @@
-use crate::Error;
-use rusqlite::Connection;
+use crate::{Decision, Error, Key, Kind, Preset, Purchase, Resource};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
+
+impl Preset {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Blur => "blur",
+            Self::Sensitivity => "sensitivity",
+        }
+    }
+}
+
+fn changed_one(count: usize) -> Result<(), Error> {
+    if count != 1 {
+        return Err("Неожиданное состояние операции".into());
+    }
+    Ok(())
+}
 
 pub struct Store {
     conn: Connection,
@@ -29,5 +46,146 @@ impl Store {
         }
         tx.commit()?;
         Ok(store)
+    }
+
+    pub fn admit(&mut self, p: &Purchase) -> Result<Decision, Error> {
+        if p.key.kind != Kind::Points {
+            return Err("Донаты пока не поддерживаются".into());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let same = tx
+            .query_row(
+                "SELECT reward_id IS ?3 AND preset = ?4 FROM operations
+                 WHERE source = ?1 AND kind = 'points' AND operation_id = ?2",
+                params![
+                    p.key.source,
+                    p.key.operation_id,
+                    p.reward_id,
+                    p.preset.name()
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?;
+        let decision = if let Some(same) = same {
+            if same {
+                Decision::Duplicate
+            } else {
+                Decision::Conflict
+            }
+        } else {
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations
+                 WHERE phase IN ('reserved', 'armed', 'active', 'blocked'))",
+                [],
+                |r| r.get(0),
+            )?;
+            let resource = match p.preset.resource() {
+                Resource::Screen => "screen",
+                Resource::Mouse => "mouse",
+            };
+            let (decision, phase, reason, desired) = if busy {
+                (Decision::Canceled, "done", Some("busy"), Some("CANCELED"))
+            } else {
+                (Decision::Reserved, "reserved", None, None)
+            };
+            changed_one(tx.execute(
+                "INSERT INTO operations
+                 (source, kind, operation_id, reward_id, preset, resource, phase, reason, desired)
+                 VALUES (?1, 'points', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    p.key.source,
+                    p.key.operation_id,
+                    p.reward_id,
+                    p.preset.name(),
+                    resource,
+                    phase,
+                    reason,
+                    desired
+                ],
+            )?)?;
+            decision
+        };
+        tx.commit()?;
+        Ok(decision)
+    }
+
+    pub(crate) fn require_idle(&self) -> Result<(), Error> {
+        let ready: bool = self.conn.query_row(
+            "SELECT clean_exit AND NOT stopped AND NOT manual_check AND NOT own_pause
+             AND NOT EXISTS(SELECT 1 FROM operations WHERE phase != 'done' OR desired IS NOT observed)
+             FROM session WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if !ready {
+            return Err("Нужна проверка оператора: сеанс не завершён или приём закрыт".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pause(&self, original: bool) -> Result<(), Error> {
+        changed_one(self.conn.execute(
+            "UPDATE session SET original_pause = ?1, own_pause = NOT ?1 WHERE id = 1",
+            [original],
+        )?)
+    }
+
+    pub(crate) fn release_pause(&self) -> Result<bool, Error> {
+        Ok(self.conn.execute(
+            "UPDATE session SET own_pause = 0 WHERE id = 1 AND own_pause = 1",
+            [],
+        )? == 1)
+    }
+
+    pub(crate) fn arm(&self, key: &Key, snapshot: i32) -> Result<(), Error> {
+        changed_one(self.conn.execute(
+            "UPDATE operations SET phase = 'armed', snapshot = ?3
+             WHERE source = ?1 AND kind = 'points' AND operation_id = ?2 AND phase = 'reserved'",
+            params![key.source, key.operation_id, snapshot],
+        )?)
+    }
+
+    pub(crate) fn activate(&self, key: &Key, now: Duration) -> Result<(), Error> {
+        changed_one(self.conn.execute(
+            "UPDATE operations SET phase = 'active', started_ms = ?3
+             WHERE source = ?1 AND kind = 'points' AND operation_id = ?2 AND phase = 'armed'",
+            params![
+                key.source,
+                key.operation_id,
+                i64::try_from(now.as_millis())?
+            ],
+        )?)
+    }
+
+    pub(crate) fn finish(&self, key: &Key, now: Duration) -> Result<(), Error> {
+        changed_one(self.conn.execute(
+            "UPDATE operations SET phase = 'done', desired = 'FULFILLED',
+             ended_ms = ?3, elapsed_ms = ?3 - started_ms
+             WHERE source = ?1 AND kind = 'points' AND operation_id = ?2 AND phase = 'active'",
+            params![
+                key.source,
+                key.operation_id,
+                i64::try_from(now.as_millis())?
+            ],
+        )?)
+    }
+
+    pub(crate) fn desired(&self, key: &Key) -> Result<String, Error> {
+        Ok(self.conn.query_row(
+            "SELECT desired FROM operations
+             WHERE source = ?1 AND kind = 'points' AND operation_id = ?2",
+            params![key.source, key.operation_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn observe(&self, key: &Key, status: &str) -> Result<(), Error> {
+        changed_one(self.conn.execute(
+            "UPDATE operations SET observed = ?3
+             WHERE source = ?1 AND kind = 'points' AND operation_id = ?2",
+            params![key.source, key.operation_id, status],
+        )?)
     }
 }
