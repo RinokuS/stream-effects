@@ -20,6 +20,39 @@ fn payment() -> Event {
 }
 
 #[test]
+fn reward_id_is_escaped_only_for_display() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    let id = "р\n1\t\x1b";
+    engine
+        .advance_to(Duration::ZERO, &[reward(id, "reward-blur")], &mut world)
+        .unwrap();
+    assert_eq!(world.rewards[id], Status::Unfulfilled);
+    world.rewards.remove(id);
+    let error = engine.advance_to(END, &[], &mut world).unwrap_err();
+    let key = r"points:р\n1\t\u{1b}";
+    assert!(error.to_string().contains(key));
+    assert!(
+        engine
+            .log
+            .iter()
+            .all(|line| !line.contains(char::is_control))
+    );
+    assert!(
+        engine
+            .log
+            .iter()
+            .any(|line| line.contains(key) && line.contains("started"))
+    );
+    let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    let stored: String = db
+        .query_row("SELECT operation_id FROM operations", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, id);
+}
+
+#[test]
 fn lost_request_vs_reply() {
     for (lost_request, commands) in [(true, 2), (false, 1)] {
         let dir = tempfile::tempdir().unwrap();
@@ -44,8 +77,14 @@ fn lost_request_vs_reply() {
         assert_eq!(world.rewards["r"] == Status::Unfulfilled, lost_request);
         assert!(!engine.log.iter().any(|line| line.contains("confirmed")));
         engine
-            .advance_to(END, &[Event::Reconnect, Event::Reconnect], &mut world)
+            .advance_to(END * 2, &[Event::Reconnect, Event::Reconnect], &mut world)
             .unwrap();
+        let mut confirmations = engine.log.iter().filter(|line| line.ends_with("confirmed"));
+        assert_eq!(
+            confirmations.next().map(String::as_str),
+            Some("20s points:r FULFILLED confirmed")
+        );
+        assert_eq!(confirmations.next(), None);
         assert_eq!(world.starts, 1);
         assert_eq!(world.restores, 1);
         assert_eq!(world.commands, commands);
@@ -79,6 +118,12 @@ fn missed_rewards() {
     assert_eq!(world.rewards["live"], Status::Unfulfilled);
     assert_eq!(world.rewards["missed"], Status::Canceled);
     assert_eq!(world.rewards["foreign"], Status::Unfulfilled);
+    for expected in [
+        "0s points:early CANCELED confirmed",
+        "3s points:missed CANCELED confirmed",
+    ] {
+        assert!(engine.log.iter().any(|line| line == expected));
+    }
     let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
     assert_row(
         &db,
@@ -183,6 +228,12 @@ fn unknown_status_does_not_hide_other_unconfirmed_results() {
     assert!(error.to_string().contains("points:r"), "{error}");
     assert_eq!(world.commands, 1);
     assert_eq!(world.rewards["later"], Status::Canceled);
+    assert!(
+        engine
+            .log
+            .iter()
+            .any(|line| line == "10s points:later CANCELED confirmed")
+    );
     assert!(world.paused);
     let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
     assert_row(

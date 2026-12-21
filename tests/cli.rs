@@ -11,7 +11,7 @@ fn review_report() {
         "INSERT INTO operations
          (source, kind, operation_id, preset, resource, phase, review, reason, elapsed_ms)
          VALUES ('payment-sim', 'donation', 'interrupted', 'blur', 'screen', 'done', 1, 'stopped', 2123),
-                ('payment-sim', 'donation', 'queued', 'blur', 'screen', 'done', 1, 'stopped', NULL),
+                ('payment-sim', 'donation', 'queued\nid', 'blur', 'screen', 'done', 1, 'stopped\rnow', NULL),
                 ('payment-sim', 'donation', 'successful', 'sensitivity', 'mouse', 'done', 0, NULL, 10000);",
     ).unwrap();
     for stopped in [false, true] {
@@ -24,7 +24,10 @@ fn review_report() {
             .unwrap();
         assert_eq!(output.status.success(), !stopped);
         let text = String::from_utf8(output.stdout).unwrap();
-        for (id, elapsed) in [("interrupted", "2123"), ("queued", "unknown")] {
+        let (_, report) = text.split_once("Платежи на разбор:").unwrap();
+        assert_eq!(report.trim().lines().count(), 2);
+        assert!(report.contains(r"stopped\rnow"));
+        for (id, elapsed) in [("interrupted", "2123"), (r"queued\nid", "unknown")] {
             assert_eq!(text.matches(id).count(), 1, "{text}");
             let line = text.lines().find(|line| line.contains(id)).unwrap();
             for field in ["payment-sim", "donation", "blur", "stopped", elapsed] {

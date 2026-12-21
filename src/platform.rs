@@ -28,13 +28,11 @@ pub(crate) fn deliver(
         Some(Status::Canceled) => "CANCELED",
         Some(Status::Fulfilled) => "FULFILLED",
         Some(Status::Unfulfilled) => "UNFULFILLED",
-        None => return Err(format!("points:{id} статус награды недоступен").into()),
+        None => return Err(format!("{key} статус награды недоступен").into()),
     };
     store.observe(key, observed)?;
     if observed != desired {
-        return Err(
-            format!("points:{id} статус {observed} не совпадает с решением {desired}").into(),
-        );
+        return Err(format!("{key} статус {observed} не совпадает с решением {desired}").into());
     }
     Ok(Some(desired))
 }
@@ -42,22 +40,27 @@ pub(crate) fn deliver(
 fn check_status(
     store: &Store,
     world: &mut World,
-    key: &Key,
+    key: Key,
+    confirmed: &mut Vec<(Key, String)>,
     issues: &mut Vec<String>,
 ) -> Result<(), Error> {
-    if let Err(error) = deliver(store, world, key) {
-        if error.is::<rusqlite::Error>() {
-            return Err(error);
-        }
-        issues.push(error.to_string());
+    match deliver(store, world, &key) {
+        Ok(Some(status)) => confirmed.push((key, status)),
+        Ok(None) => {}
+        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+        Err(error) => issues.push(error.to_string()),
     }
     Ok(())
 }
 
-pub(crate) fn reconcile(store: &mut Store, world: &mut World) -> Result<(), Error> {
+pub(crate) fn reconcile(
+    store: &mut Store,
+    world: &mut World,
+    confirmed: &mut Vec<(Key, String)>,
+) -> Result<(), Error> {
     let mut issues = Vec::new();
     for key in store.unconfirmed()? {
-        check_status(store, world, &key, &mut issues)?;
+        check_status(store, world, key, confirmed, &mut issues)?;
     }
     let Some(pending) = world.pending() else {
         issues.push("Недоступен список ожидающих наград".into());
@@ -75,8 +78,8 @@ pub(crate) fn reconcile(store: &mut Store, world: &mut World) -> Result<(), Erro
         // Повтор известного ключа, включая активный, не меняет его решение.
         match store.admit_with(&p, Some("missed"))? {
             Decision::Duplicate => {}
-            Decision::Canceled => check_status(store, world, &p.key, &mut issues)?,
-            _ => issues.push(format!("points:{} конфликт награды", p.key.operation_id)),
+            Decision::Canceled => check_status(store, world, p.key, confirmed, &mut issues)?,
+            _ => issues.push(format!("{} конфликт награды", p.key)),
         }
     }
     if world.disconnected {

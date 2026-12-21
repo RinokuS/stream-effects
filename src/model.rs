@@ -40,6 +40,17 @@ pub struct Key {
     pub operation_id: String,
 }
 
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}",
+            self.kind.name(),
+            self.operation_id.escape_debug()
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Purchase {
     pub key: Key,

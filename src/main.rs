@@ -10,8 +10,11 @@ fn review_report(engine: &Engine) -> Result<(), Error> {
             .elapsed_ms
             .map_or_else(|| "unknown".into(), |ms| format!("{ms}ms"));
         println!(
-            "{}:donation:{} {} {} {elapsed}",
-            review.key.source, review.key.operation_id, review.preset, review.reason
+            "{}:{} {} {} {elapsed}",
+            review.key.source.escape_debug(),
+            review.key,
+            review.preset,
+            review.reason.escape_debug()
         );
     }
     Ok(())

@@ -368,7 +368,12 @@ impl Engine {
     }
 
     fn reconcile(&mut self, world: &mut World) -> Result<Option<Error>, Error> {
-        let error = match platform::reconcile(&mut self.store, world) {
+        let mut confirmed = Vec::new();
+        let result = platform::reconcile(&mut self.store, world, &mut confirmed);
+        for (key, status) in confirmed {
+            self.record_confirmation(&key, &status);
+        }
+        let error = match result {
             Ok(()) => None,
             Err(error) if error.is::<rusqlite::Error>() => return Err(error),
             Err(error) => {
@@ -381,17 +386,17 @@ impl Engine {
     }
 
     fn record(&mut self, key: &Key, result: &str) {
-        self.log.push(format!(
-            "{}s {}:{} {result}",
-            self.now.as_secs(),
-            key.kind.name(),
-            key.operation_id
-        ));
+        self.log
+            .push(format!("{}s {key} {result}", self.now.as_secs()));
+    }
+
+    fn record_confirmation(&mut self, key: &Key, status: &str) {
+        self.record(key, &format!("{status} confirmed"));
     }
 
     fn confirm(&mut self, world: &mut World, key: &Key, batch: &mut Batch) -> Result<(), Error> {
         match platform::deliver(&self.store, world, key) {
-            Ok(Some(status)) => self.record(key, &format!("{status} confirmed")),
+            Ok(Some(status)) => self.record_confirmation(key, &status),
             Ok(None) => self.record(key, "нет связи, ожидается сверка"),
             Err(error) if error.is::<rusqlite::Error>() => return Err(error),
             Err(error) => {
