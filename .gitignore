@@ -18,7 +18,7 @@ target/
 
 # Agent scratch space, machine-specific state and real event captures.
 /.agent/
-/.local/
+.local/
 /logs/
 *.log
 *.dmp
@@ -29,6 +29,8 @@ target/
 *.db-wal
 
 # Local configuration and credentials. Only sanitized examples are public.
+/compose.override.yaml
+/compose.override.yml
 .env
 .env.*
 *.env
