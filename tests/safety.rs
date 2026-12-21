@@ -69,6 +69,39 @@ fn late_stop_does_not_cancel_earlier_deadline() {
 }
 
 #[test]
+fn failed_deadline_confirmation_does_not_skip_later_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    engine
+        .advance_to(Duration::ZERO, &[reward("r1", "reward-blur")], &mut world)
+        .unwrap();
+    world.rewards.insert("r1".into(), Status::Canceled);
+    let error = engine
+        .advance_to(Duration::from_secs(11), &[Event::Stop], &mut world)
+        .unwrap_err();
+    assert!(error.to_string().contains("не совпадает"), "{error}");
+    assert_eq!(world.restores, 1);
+    let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    assert_row(
+        &db,
+        "SELECT phase = 'done' AND ended_ms = 10000 AND reason IS NULL
+         AND desired = 'FULFILLED' AND observed = 'CANCELED' FROM operations WHERE operation_id = 'r1'",
+    );
+    engine
+        .advance_to(
+            Duration::from_secs(12),
+            &[reward("r2", "reward-blur")],
+            &mut world,
+        )
+        .unwrap();
+    assert_eq!(world.starts, 1);
+    assert_eq!(world.rewards["r2"], Status::Canceled);
+    assert!(engine.stopped().unwrap());
+    assert!(world.paused);
+}
+
+#[test]
 fn invalid_event_does_not_prevent_stop_or_later_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::default();

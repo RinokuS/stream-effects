@@ -47,15 +47,22 @@ impl Engine {
             return Err("Нельзя перемещать время назад".into());
         }
         let mut stop = events.iter().any(|e| matches!(e, Event::Stop));
-        if let Some(running) = &self.running
+        let deadline_result = if let Some(running) = &self.running
             && (running.deadline < t || (running.deadline == t && !stop))
         {
             self.now = running.deadline;
-            self.finish(world, None)?;
-        }
-        self.now = t;
+            self.finish(world, None)
+        } else {
+            Ok(())
+        };
         if stop {
-            self.stop(world)?;
+            self.now = t;
+            // Стоп обязателен даже при ошибке завершения более раннего эффекта.
+            let stop_result = self.stop(world);
+            deadline_result.and(stop_result)?;
+        } else {
+            deadline_result?;
+            self.now = t;
         }
         let mut purchase_error = None;
         for event in events {
