@@ -1,51 +1,56 @@
 # Stream Effects
 
-[![Rust: Linux и Windows](https://github.com/RinokuS/stream-effects/actions/workflows/rust.yml/badge.svg?branch=001-stream-effects-v1)](https://github.com/RinokuS/stream-effects/actions/workflows/rust.yml)
-[![Docker: сборка и демо](https://github.com/RinokuS/stream-effects/actions/workflows/docker.yml/badge.svg?branch=001-stream-effects-v1)](https://github.com/RinokuS/stream-effects/actions/workflows/docker.yml)
+**English** · [Русский](README.ru.md)
+
+[![Rust: Linux and Windows](https://github.com/RinokuS/stream-effects/actions/workflows/rust.yml/badge.svg)](https://github.com/RinokuS/stream-effects/actions/workflows/rust.yml)
+[![Docker: build and demo](https://github.com/RinokuS/stream-effects/actions/workflows/docker.yml/badge.svg)](https://github.com/RinokuS/stream-effects/actions/workflows/docker.yml)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-b7410e?logo=rust&logoColor=white)](Cargo.toml)
-[![SQLite встроена](https://img.shields.io/badge/SQLite-bundled-075985?logo=sqlite&logoColor=white)](src/schema.sql)
-[![Лицензия MIT](https://img.shields.io/badge/license-MIT-22863a)](LICENSE)
-[![Статус: локальный прототип](https://img.shields.io/badge/status-local%20prototype-6d28d9)](specs/001-stream-effects-v1/spec.md)
+[![Bundled SQLite](https://img.shields.io/badge/SQLite-bundled-075985?logo=sqlite&logoColor=white)](src/schema.sql)
+[![MIT license](https://img.shields.io/badge/license-MIT-22863a)](LICENSE)
+[![Status: local prototype](https://img.shields.io/badge/status-local%20prototype-6d28d9)](specs/001-stream-effects-v1/spec.md)
 
-**Зритель меняет условия игры на 10 секунд. Стример получает обратно свои настройки.**
+**Viewers change the game for 10 seconds. Then the streamer gets their settings back.**
 
-Stream Effects — локальное приложение на Rust для временных игровых эффектов за баллы канала и донаты.
-Оно решает, какие эффекты можно запустить вместе, сохраняет состояние перед изменением
-и проверяет восстановление, прежде чем подтвердить награду.
+Stream Effects is a local Rust application that turns Channel Points redemptions and
+donations into temporary gameplay effects. It decides which effects can run together,
+saves the original settings, and verifies that they’ve been restored before marking
+a redemption as fulfilled.
 
 > [!NOTE]
-> **Сейчас доступен симулятор.** Демо моделирует покупку и размытие экрана в памяти.
-> Оно не меняет изображение на мониторе и настройки мыши, не списывает баллы или деньги.
-> Twitch, Streamer.bot, токены и права администратора для запуска не нужны.
+> **This prototype is a simulator.** The demo models a redemption and a screen
+> blur in memory. It leaves your display, mouse settings, points, and money untouched.
+> You can run it without Twitch, Streamer.bot, credentials, or administrator privileges.
 
-[Быстрый старт](#быстрый-старт) · [Docker](#запуск-в-docker) · [Установка](#установка) · [Сборка](#сборка) · [Проверки](#проверки) · [Устранение неполадок](#устранение-неполадок)
+[Quick start](#quick-start) · [Docker](#run-with-docker) · [Installation](#installation) · [Build](#build) · [Checks](#checks) · [Troubleshooting](#troubleshooting)
 
-## Быстрый старт
+## Quick start
 
-Скачайте [ZIP с исходниками](https://github.com/RinokuS/stream-effects/archive/refs/heads/001-stream-effects-v1.zip)
-и распакуйте его или клонируйте ветку прототипа:
+On GitHub, select **Code → Download ZIP** and extract the archive, or clone the repository:
 
 ```sh
-git clone --branch 001-stream-effects-v1 https://github.com/RinokuS/stream-effects.git
+git clone https://github.com/RinokuS/stream-effects.git
 cd stream-effects
 ```
 
-В корне проекта выберите один способ запуска:
+If the cloned directory has no `Cargo.toml`, run `git switch 001-stream-effects-v1`
+to check out the prototype. For a ZIP download, select that branch before downloading.
 
-**Через [Docker Compose](#запуск-в-docker)** — без установки Rust:
+From the project root, choose one of these commands:
+
+**With [Docker Compose](#run-with-docker)** — no local Rust installation needed:
 
 ```sh
 docker compose run --build --rm app
 ```
 
-**Напрямую через Cargo** — нужны [Rust 1.89+ и компилятор C](#установка):
+**With Cargo** — requires [Rust 1.89+ and a C compiler](#installation):
 
 ```sh
 cargo run --locked -- demo
 ```
 
-Оба способа собирают приложение и запускают `demo`. Первая сборка требует доступа
-к сети для загрузки зависимостей. Пример вывода с условным ID заявки:
+Both commands build the application and run `demo`. The first build needs internet
+access to download dependencies. Here’s a sample run with a fictional redemption ID:
 
 ```text
 0s points:r123-42 blur started
@@ -54,50 +59,51 @@ cargo run --locked -- demo
 Платежи на разбор:
 ```
 
-Время в демо **виртуальное**: ждать 10 секунд не придётся. Сначала симулятор
-возвращает исходное значение (`restored`), затем получает подтверждение от имитатора
-платформы (`FULFILLED confirmed`). Пустой список в конце означает, что нет платежей,
-требующих внимания. При повторном запуске создаётся новая заявка с другим ID.
+The demo uses a **virtual clock**, so you won’t have to wait 10 seconds. The simulator
+restores the original setting (`restored`) before the simulated platform confirms
+the redemption (`FULFILLED confirmed`). The last line means “Payments to review.”
+An empty list means no payments need attention. Each run creates a new redemption ID.
 
-`demo` — единственная команда исполняемого файла. Донаты, аварийный стоп,
-разрывы связи и сбои хранилища можно воспроизвести в [интеграционных тестах](#проверки).
+`demo` is the only CLI command. The [integration tests](#checks) cover donations,
+emergency stops, dropped connections, and storage failures.
 
-## Как работают эффекты
+## How effects work
 
-В прототипе два эффекта: размытие экрана (`blur`) и изменение чувствительности
-мыши (`sensitivity`). Каждый занимает свой ресурс на 10 секунд.
+The prototype simulates two effects: screen blur (`blur`) and a change in mouse
+sensitivity (`sensitivity`). Each occupies its own resource for 10 seconds.
 
-| Событие | Решение приложения |
+| Event | What the application does |
 |---|---|
-| Награда за баллы, пока действует любой эффект | Сразу запросить отмену с возвратом баллов. В очереди награда не остаётся. |
-| Донат на свободный ресурс | Запустить сразу, со своим таймером. |
-| Донат на занятый ресурс | Дождаться своей очереди и проверенного восстановления ресурса. Новая оплата не продлевает текущий эффект. |
-| Повторная доставка той же покупки | Сохранить первое решение, не запускать эффект повторно. |
-| Аварийный стоп | Закрыть приём, восстановить ресурсы, отменить прерванные награды. Прерванные и ожидающие донаты передать стримеру на разбор. |
+| A viewer redeems points while any effect is active | Requests cancellation and a points refund immediately. Redemptions never enter a queue. |
+| A donation targets a free resource | Starts the effect immediately with its own timer. |
+| A donation targets a busy resource | Queues the effect until the previous one ends and restoration is verified. A new donation doesn’t extend a running effect. |
+| The same purchase arrives again | Keeps the original decision and skips the duplicate. |
+| Emergency stop | Stops accepting purchases, restores resources, cancels interrupted redemptions, and flags interrupted and queued donations for manual review. |
 
-Например, зритель покупает размытие за баллы, а через три секунды другой зритель
-донатит на изменение чувствительности:
+For example, one viewer redeems points for a screen blur. Three seconds later,
+another viewer donates to change the mouse sensitivity:
 
 ```text
-Время             0 с      3 с                  10 с     13 с
-Экран             ├────────── размытие ─────────┤
-Мышь                       ├────── чувствительность ─────┤
-Награды за баллы  ├────────── группа на паузе ───────────┤
+Time              0s       3s                   10s      13s
+Screen            ├──────────── blur ───────────┤
+Mouse                      ├──────── sensitivity ────────┤
+Channel Points    ├──────── reward group paused ─────────┤
 ```
 
-На 10-й секунде экран уже восстановлен, но новую награду за баллы приложение
-отклонит: мышь всё ещё занята. На 13-й секунде оно снимет свою паузу.
-Этот сценарий можно [посмотреть в коде](tests/donations.rs) или запустить отдельно:
+At 10 seconds the screen is back to normal, but the mouse effect is still active.
+The application would cancel a new points redemption at that moment. At 13 seconds
+it lifts its own pause on the reward group. [Read the test](tests/donations.rs)
+or run it directly:
 
 ```sh
 cargo test --locked --test donations independent_deadlines
 ```
 
-## Запуск в Docker
+## Run with Docker
 
-Подойдёт [Docker Desktop](https://docs.docker.com/desktop/) в режиме Linux-контейнеров
-или Docker Engine с [плагином Compose](https://docs.docker.com/compose/install/linux/).
-Все команды выполняются в каталоге с [`compose.yaml`](compose.yaml).
+Use [Docker Desktop](https://docs.docker.com/desktop/) in Linux container mode or
+Docker Engine with the [Compose plugin](https://docs.docker.com/compose/install/linux/).
+Run these commands from the directory containing [`compose.yaml`](compose.yaml):
 
 ```sh
 docker compose version
@@ -105,91 +111,90 @@ docker compose build app
 docker compose run --rm app
 ```
 
-[`Dockerfile`](Dockerfile) собирает оптимизированную версию на Rust 1.89 с `Cargo.lock`.
-В финальный образ на базе Debian Slim попадают исполняемый файл и лицензия.
-Демо работает без прав root. После строки `Платежи на разбор:` оно завершается, и `--rm` удаляет
-контейнер. Для повторного запуска достаточно последней команды. После обновления
-исходников повторите сборку или используйте команду из [быстрого старта](#быстрый-старт).
+The [`Dockerfile`](Dockerfile) builds an optimized binary with Rust 1.89 and the
+dependencies pinned in `Cargo.lock`. The final Debian Slim image contains the binary
+and its license. The demo runs as a non-root user and exits after printing the list
+of payments to review. `--rm` removes the container. To run it again, repeat the last
+command. After updating the source, rebuild the image or use the [quick start](#quick-start) command.
 
-**Данные.** Compose подключает именованный том `state` к `/app/.local`. База
-`demo/state.sqlite3` внутри тома переживает удаление контейнера и пересборку образа.
-У запуска через Cargo своя история в `.local/demo/` на компьютере. Команда
-`docker compose down` удаляет сеть проекта и сохраняет том. Флаг `--volumes`
-удалит и историю запусков.
+**Data.** Compose mounts a named volume called `state` at `/app/.local`. The database
+at `demo/state.sqlite3` inside that volume survives container removal and image rebuilds.
+Cargo runs keep a separate history in `.local/demo/` on your computer.
+`docker compose down` removes the project network and keeps the volume.
+Adding `--volumes` deletes the history as well.
 
-**Сеть и Streamer.bot.** Демо работает автономно. Для будущего WebSocket-клиента
-Compose задаёт имя `host.docker.internal`, указывающее на хост Docker. Если Streamer.bot
-запущен на этом компьютере со стандартным портом и путём, адрес из контейнера будет
-`ws://host.docker.internal:8080/`. Соединение инициирует клиент, поэтому публиковать
-порт контейнера через `ports` не требуется. На Linux сервер, слушающий только
-`127.0.0.1` хоста, через адрес шлюза недоступен. Для демо настройки бота менять не нужно.
+**Networking and Streamer.bot.** The demo runs offline. Compose maps
+`host.docker.internal` to the Docker host for a future WebSocket client. If Streamer.bot
+runs on that host with its default port and path, the client’s address will be
+`ws://host.docker.internal:8080/`. The client initiates the connection, so there’s
+no container port to publish. On Linux, a server bound only to the host’s `127.0.0.1`
+is unreachable via the gateway address. You don’t need to change any bot settings for the demo.
 
-## Установка
+## Installation
 
-Этот раздел нужен только для сборки без Docker.
+These prerequisites apply only when building without Docker.
 
-| Компонент | Для чего нужен |
+| Component | Purpose |
 |---|---|
-| [Rust и Cargo](https://rustup.rs/) | Минимальная версия Rust — **1.89.0**, редакция языка — 2024. |
-| Компилятор C и системный компоновщик | `rusqlite` собирает SQLite из исходников. Отдельно устанавливать SQLite не нужно. |
-| Git | Для клонирования репозитория. Если скачали ZIP, достаточно распаковать архив. |
-| `rustfmt` и `clippy` | Для проверки форматирования и анализа кода при разработке. |
+| [Rust and Cargo](https://rustup.rs/) | Rust **1.89.0** or later, edition 2024. |
+| C compiler and system linker | `rusqlite` builds SQLite from source. No separate SQLite installation is needed. |
+| Git | Clones the repository. You can also download and extract a ZIP archive. |
+| `rustfmt` and `clippy` | Check formatting and lint the code during development. |
 
 ### Linux
 
-На Debian и Ubuntu установите инструменты сборки:
+On Debian or Ubuntu, install the build tools:
 
 ```sh
 sudo apt update
 sudo apt install build-essential curl git
 ```
 
-Если Rust ещё не установлен, запустите официальный установщик [rustup](https://rustup.rs/):
+If you don’t have Rust yet, run the official [rustup](https://rustup.rs/) installer:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-Откройте новый терминал или выполните `. "$HOME/.cargo/env"` в текущем сеансе Bash.
+Open a new terminal or run `. "$HOME/.cargo/env"` in your current Bash session.
 
 ### Windows 10/11 x64
 
-1. Установите [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
-   Выберите рабочую нагрузку **«Разработка классических приложений на C++»** с MSVC и Windows SDK.
-2. Скачайте и запустите `rustup-init.exe` с [rustup.rs](https://rustup.rs/).
-   Для 64-разрядного ПК используйте набор инструментов `x86_64-pc-windows-msvc`.
-3. Откройте новое окно PowerShell. Если планируете клонировать репозиторий,
-   установите [Git for Windows](https://gitforwindows.org/).
+1. Install [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
+   Select **Desktop development with C++**, including MSVC and the Windows SDK.
+2. Download and run `rustup-init.exe` from [rustup.rs](https://rustup.rs/).
+   For a 64-bit PC, use the `x86_64-pc-windows-msvc` toolchain.
+3. Open a new PowerShell window. If you plan to clone the repository,
+   install [Git for Windows](https://gitforwindows.org/).
 
-Инструкции для Windows приведены для целевой платформы. Сборка и тесты прототипа
-проверены на Linux x86_64.
+Windows is the target platform. The prototype has been built and tested locally on Linux x86_64.
 
-### Проверка установки
+### Verify the installation
 
-Проверьте доступность инструментов:
+Check that both tools are available:
 
 ```sh
 rustc --version
 cargo --version
 ```
 
-Если установленная через rustup версия Rust ниже 1.89, выполните `rustup update stable`.
-Получите исходники по инструкции из [быстрого старта](#быстрый-старт).
+If you installed Rust through rustup and your version is below 1.89, run
+`rustup update stable`. Follow the [quick start](#quick-start) to get the source.
 
-## Сборка
+## Build
 
-Флаг `--locked` использует версии зависимостей из [`Cargo.lock`](Cargo.lock)
-и останавливает сборку, если Cargo требуется изменить этот файл.
+`--locked` uses the dependency versions in [`Cargo.lock`](Cargo.lock) and stops
+the build if Cargo would need to modify the lockfile.
 
-| Задача | Команда |
+| Task | Command |
 |---|---|
-| Проверить код без сборки исполняемого файла | `cargo check --locked` |
-| Собрать отладочную версию | `cargo build --locked` |
-| Собрать оптимизированную версию | `cargo build --release --locked` |
-| Собрать и запустить оптимизированное демо | `cargo run --release --locked -- demo` |
+| Check the code without producing a binary | `cargo check --locked` |
+| Build a debug binary | `cargo build --locked` |
+| Build an optimized binary | `cargo build --release --locked` |
+| Build and run the optimized demo | `cargo run --release --locked -- demo` |
 
-После сборки можно запустить программу напрямую, без Cargo. По умолчанию отладочная
-сборка находится в `target/debug/`, оптимизированная — в `target/release/`.
+You can run the binary directly without Cargo. By default, debug builds go to
+`target/debug/` and optimized builds go to `target/release/`.
 
 **Linux**
 
@@ -204,15 +209,15 @@ cargo --version
 ```
 
 <details>
-<summary><strong>Сборка без доступа к сети</strong></summary>
+<summary><strong>Build offline</strong></summary>
 
-Пока сеть доступна, загрузите зависимости в локальный кэш Cargo:
+While online, download dependencies into the local Cargo cache:
 
 ```sh
 cargo fetch --locked
 ```
 
-Затем на том же компьютере с установленными инструментами сборки:
+You can then build, run, and test offline on the same machine:
 
 ```sh
 cargo build --release --locked --offline
@@ -220,25 +225,25 @@ cargo run --release --locked --offline -- demo
 cargo test --locked --offline
 ```
 
-После изменения `Cargo.lock` может понадобиться повторная загрузка зависимостей.
+If `Cargo.lock` changes, you may need to fetch dependencies again.
 
 </details>
 
-## Проверки
+## Checks
 
-При отправке изменений и в pull request [GitHub Actions](https://github.com/RinokuS/stream-effects/actions)
-запускает две независимые проверки. [Rust](.github/workflows/rust.yml) проверяет
-приложение на Linux и Windows, а [Docker](.github/workflows/docker.yml) собирает
-образ на Linux, запускает демо и проверяет, что после удаления контейнера база осталась в томе.
+[GitHub Actions](https://github.com/RinokuS/stream-effects/actions) runs two workflows
+on pushes and pull requests. [Rust](.github/workflows/rust.yml) checks the application
+on Linux and Windows. [Docker](.github/workflows/docker.yml) builds the image on Linux,
+runs the demo, and checks that the database survives container removal.
 
 ```mermaid
 flowchart LR
-    A["Linux и Windows"] --> B["rustfmt и Clippy"] --> C["Тесты"] --> D["Release и демо"]
-    E["Docker на Linux"] --> F["Сборка образа"] --> G["Демо"] --> H["Проверка тома SQLite"]
+    A["Linux and Windows"] --> B["rustfmt and Clippy"] --> C["Tests"] --> D["Release build and demo"]
+    E["Docker on Linux"] --> F["Build image"] --> G["Run demo"] --> H["Check SQLite volume"]
 ```
 
-Для установки компонентов проверки через rustup достаточно один раз выполнить
-`rustup component add rustfmt clippy`. Затем запустите:
+To run the Rust checks locally, install the tools once with
+`rustup component add rustfmt clippy`. Then run:
 
 ```sh
 cargo fmt --check
@@ -248,82 +253,82 @@ cargo build --release --locked
 cargo run --release --locked -- demo
 ```
 
-Тесты используют временные каталоги, файловые базы SQLite и управляемое время.
-Они не затрагивают историю ваших запусков демо.
+Tests use temporary directories, file-backed SQLite databases, and a virtual clock.
+They leave your demo history untouched.
 
-| Что проверить отдельно | Команда |
+| Scenario | Command |
 |---|---|
-| Входные события, допустимые пресеты и ограничения БД | `cargo test --locked --test input --test store` |
-| Конкурирующие награды, повторы и возврат баллов | `cargo test --locked --test rewards` |
-| Аварийный стоп, частичное применение и повторный откат | `cargo test --locked --test safety` |
-| Одновременные эффекты и очередь донатов | `cargo test --locked --test donations` |
-| Потеря запроса или ответа, сверка пропущенных заявок | `cargo test --locked --test reconnect` |
-| Перезапуск, блокировка второго экземпляра и отказы записи | `cargo test --locked --test recovery --test storage_faults` |
-| Аргументы командной строки, вывод и код завершения | `cargo test --locked --test cli` |
+| Input validation, allowed presets, and database constraints | `cargo test --locked --test input --test store` |
+| Competing redemptions, duplicates, and refunds | `cargo test --locked --test rewards` |
+| Emergency stop, partial application, and restoration retries | `cargo test --locked --test safety` |
+| Concurrent effects and donation queues | `cargo test --locked --test donations` |
+| Lost requests or responses and missed redemptions | `cargo test --locked --test reconnect` |
+| Restart recovery, single-instance locking, and write failures | `cargo test --locked --test recovery --test storage_faults` |
+| CLI arguments, output, and exit codes | `cargo test --locked --test cli` |
 
-## Хранение данных и восстановление
+## Storage and recovery
 
-Демо создаёт `.local/demo/` **относительно рабочего каталога**, а не расположения
-исполняемого файла. Для продолжения с той же историей запускайте программу из того же каталога.
+The demo creates `.local/demo/` relative to the **working directory**, not the binary.
+Run it from the same directory to keep using the same history.
 
-| Файл | Содержимое |
+| File | Contents |
 |---|---|
-| `state.sqlite3` | История операций, снимки до применения эффектов, состояние сеанса и результаты сверки. |
-| `instance.lock` | Блокировка второго экземпляра. Файл остаётся на диске и после штатного выхода. |
-| `payments.jsonl` | Резервный журнал донатов при ошибке записи в SQLite. При штатном запуске может отсутствовать. |
+| `state.sqlite3` | Operation history, settings saved before each effect, session state, and reconciliation results. |
+| `instance.lock` | Prevents two instances from using the same state. The file remains after a clean exit. |
+| `payments.jsonl` | Fallback donation log for SQLite write failures. It may be absent after a normal run. |
 
-Если связь с имитатором платформы пропадает, локальный таймер продолжает работать.
-При переподключении приложение сверяет результат, а не воспроизводит покупку.
-После нештатного завершения оно проверяет сохранённые снимки и требует разрешения
-на новые запуски. Денежные компенсации остаются за стримером.
+The local timer keeps running if the simulated platform disconnects. On reconnection,
+the application checks the outcome without replaying the purchase. After an unexpected
+shutdown, it checks saved settings and requires operator approval before starting new
+effects. The streamer handles any monetary refunds.
 
 > [!IMPORTANT]
-> Не удаляйте `instance.lock` или базу по отдельности для снятия блокировки:
-> это может лишить приложение истории, необходимой для защиты от повторов.
-> Каталог `.local/` исключён из Git. Не прикладывайте его к публичным отчётам об ошибках.
+> Keep `instance.lock` and the database together. Deleting individual files to clear
+> a lock can compromise duplicate detection. Git ignores `.local/`. Keep its contents
+> out of public bug reports.
 
-## Устранение неполадок
+## Troubleshooting
 
-| Симптом | Что сделать |
+| Symptom | What to do |
 |---|---|
-| `cargo` или `rustc` не найдены | Откройте новый терминал после установки rustup и повторите проверку версий. |
-| `linker 'cc' not found` или `link.exe not found` | Проверьте установку `build-essential` на Linux либо MSVC и Windows SDK на Windows. |
-| `could not find Cargo.toml` | Перейдите в корень проекта, где лежат `Cargo.toml` и `Cargo.lock`. |
-| Программа выводит `Использование: stream-effects demo` | Передайте `demo` после `--` в Cargo или сразу после имени исполняемого файла. |
-| Не удаётся получить блокировку | Проверьте, не запущена ли другая копия с тем же каталогом данных, и есть ли права на запись. |
-| Демо сообщает об остановке или ручной сверке | Сохраните каталог состояния для разбора. `Resume` и `ManualCheckComplete` — события ядра, а не команды CLI. Для независимого прогона запустите собранный файл по абсолютному пути из нового пустого каталога. |
+| `cargo` or `rustc` not found | Open a new terminal after installing rustup and check the versions again. |
+| `linker 'cc' not found` or `link.exe not found` | Check that `build-essential` is installed on Debian or Ubuntu, or that MSVC and the Windows SDK are installed on Windows. |
+| `could not find Cargo.toml` | Switch to the project root containing `Cargo.toml` and `Cargo.lock`. |
+| The CLI prints `Использование: stream-effects demo` | This is the usage message. Pass `demo` after `--` with Cargo or directly after the binary name. |
+| The application can’t acquire the lock | Check for another instance using the same data directory and verify write permissions. |
+| The demo reports a stopped session or a required manual check | Preserve the state directory for review. `Resume` and `ManualCheckComplete` are engine events, not CLI commands. For an independent run, open a new empty directory and launch the binary by its absolute path. |
 
-## Архитектура и документация
+## Architecture and documentation
 
-| Часть проекта | Где смотреть |
+| Component | Source |
 |---|---|
-| Проверка событий и правила допуска | [`model.rs`](src/model.rs) · [`engine.rs`](src/engine.rs) |
-| Таймеры, снимки и восстановление | [`executor.rs`](src/executor.rs) · [`recovery.rs`](src/recovery.rs) |
-| Состояние операций и резерв платежей | [`store.rs`](src/store.rs) · [`schema.sql`](src/schema.sql) · [`journal.rs`](src/journal.rs) |
-| Имитаторы устройств и платформы | [`simulator.rs`](src/simulator.rs) · [`platform.rs`](src/platform.rs) |
-| Сценарий командной строки | [`main.rs`](src/main.rs) · [контракт демо](specs/001-stream-effects-v1/contracts/simulator.md) |
+| Event validation and admission rules | [`model.rs`](src/model.rs) · [`engine.rs`](src/engine.rs) |
+| Timers, snapshots, and recovery | [`executor.rs`](src/executor.rs) · [`recovery.rs`](src/recovery.rs) |
+| Operation state and fallback payment log | [`store.rs`](src/store.rs) · [`schema.sql`](src/schema.sql) · [`journal.rs`](src/journal.rs) |
+| Device and platform simulation | [`simulator.rs`](src/simulator.rs) · [`platform.rs`](src/platform.rs) |
+| CLI scenario | [`main.rs`](src/main.rs) · [demo contract](specs/001-stream-effects-v1/contracts/simulator.md) |
 
-Подробности: [архитектурные решения](specs/001-stream-effects-v1/research.md),
-[требования](specs/001-stream-effects-v1/spec.md), [модель данных](specs/001-stream-effects-v1/data-model.md)
-и [сценарии приёмки](specs/001-stream-effects-v1/quickstart.md).
+The project documentation is in Russian: [design decisions](specs/001-stream-effects-v1/research.md),
+[requirements](specs/001-stream-effects-v1/spec.md), [data model](specs/001-stream-effects-v1/data-model.md),
+and [acceptance scenarios](specs/001-stream-effects-v1/quickstart.md).
 
-### Дальнейшие планы
+### Roadmap
 
-1. Проверить паузу группы, отмену и подтверждение на тестовой награде Twitch через Streamer.bot.
-2. Проверить первый реальный эффект на Windows — размытие на мониторе игрока.
-3. До подключения эффектов со стойкими изменениями системы испытать независимое аварийное восстановление.
+1. Verify group pauses, cancellations, and fulfillment with a test Twitch reward through Streamer.bot.
+2. Test the first real Windows effect: blurring the player’s display.
+3. Test independent emergency recovery before enabling effects that persistently change system settings.
 
-### Участие в разработке
+### Contributing
 
-Перед изменением поведения сверьтесь с [планом](specs/001-stream-effects-v1/plan.md)
-и [задачами](specs/001-stream-effects-v1/tasks.md). К исправлению ошибки добавьте тест,
-который её воспроизводит. Перед отправкой изменений запустите [проверки](#проверки).
+Before changing behavior, review the [plan](specs/001-stream-effects-v1/plan.md)
+and [tasks](specs/001-stream-effects-v1/tasks.md). Include a regression test with
+bug fixes and run the [checks](#checks) before submitting changes.
 
-В отчёте об ошибке укажите ОС, версию `rustc`, команду запуска, ожидаемый и фактический
-результат. Для воспроизведения используйте вымышленные ID и обезличенный вывод.
+When reporting a bug, include your OS, `rustc` version, the command you ran, and
+the expected and actual results. Use fictional IDs and remove personal data from logs.
 
-### Лицензия
+### License
 
-Stream Effects распространяется по [лицензии MIT](LICENSE). Код можно использовать,
-изменять и распространять, в том числе в коммерческих проектах. При распространении
-копий или существенных частей кода сохраняйте текст лицензии и уведомление об авторских правах.
+Stream Effects is available under the [MIT License](LICENSE). You can use, modify,
+and distribute the code, including commercially. Keep the copyright and permission
+notices in all copies or substantial portions of the software.
