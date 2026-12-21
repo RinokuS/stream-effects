@@ -114,7 +114,9 @@ impl Engine {
                     continue;
                 }
             };
-            if let Err(error) = Running::deadline(self.now, p.preset) {
+            if p.key.kind == Kind::Points
+                && let Err(error) = Running::deadline(self.now, p.preset)
+            {
                 batch.error.get_or_insert(error);
                 continue;
             }
@@ -154,14 +156,18 @@ impl Engine {
     ) -> Result<(), Error> {
         loop {
             // После ожидания в FIFO срок отсчитывается заново.
-            let running = Running::deadline(self.now, p.preset)
-                .and_then(|deadline| Running::arm(&self.store, world, &p, deadline));
-            let running = match running {
+            let deadline = Running::deadline(self.now, p.preset);
+            let invalid_deadline = deadline.is_err();
+            let running = match deadline.and_then(|t| Running::arm(&self.store, world, &p, t)) {
                 Ok(running) => running,
                 Err(error) => {
                     if p.key.kind == Kind::Donation {
                         self.store.review_unstarted(p.preset.resource())?;
                         self.release_pause(world)?;
+                    }
+                    if invalid_deadline {
+                        batch.error.get_or_insert(error);
+                        return Ok(());
                     }
                     return Err(error);
                 }

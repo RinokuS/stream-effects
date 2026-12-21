@@ -13,7 +13,7 @@ impl Running {
         let deadline = now
             .checked_add(preset.duration())
             .ok_or("Недопустимый срок эффекта")?;
-        // Оба момента должны помещаться в INTEGER до резервирования ресурса.
+        // Оба момента должны помещаться в INTEGER до изменения устройства.
         i64::try_from(deadline.as_millis())?;
         Ok(deadline)
     }

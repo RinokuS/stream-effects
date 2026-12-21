@@ -280,6 +280,49 @@ fn failed_start_write_does_not_strand_queued_payments() {
 }
 
 #[test]
+fn new_payments_with_unrepresentable_deadlines_all_reach_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    let t = Duration::from_millis(i64::MAX as u64);
+    let events = [donation("screen", "blur"), donation("mouse", "sensitivity")];
+    engine.advance_to(t, &events, &mut world).unwrap_err();
+    let reviews = engine.reviews().unwrap();
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[0].key.operation_id, "screen");
+    assert_eq!(reviews[1].key.operation_id, "mouse");
+    assert!(
+        reviews
+            .iter()
+            .all(|r| r.reason == "start_failed" && r.elapsed_ms.is_none())
+    );
+    assert_eq!((world.starts, world.restores), (0, 0));
+    assert!(!world.paused);
+    engine.advance_to(t, &events, &mut world).unwrap();
+    assert_eq!(engine.reviews().unwrap().len(), 2);
+}
+
+#[test]
+fn stopped_payment_reaches_review_without_checking_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    engine
+        .advance_to(Duration::ZERO, &[Event::Stop], &mut world)
+        .unwrap();
+    let t = Duration::from_millis(i64::MAX as u64);
+    engine
+        .advance_to(t, &[donation("late", "blur")], &mut world)
+        .unwrap();
+    let reviews = engine.reviews().unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].key.operation_id, "late");
+    assert_eq!(reviews[0].reason, "stopped");
+    assert!(world.paused);
+    assert_eq!(world.starts, 0);
+}
+
+#[test]
 fn queued_deadline_must_fit_before_applying() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::default();
@@ -289,11 +332,14 @@ fn queued_deadline_must_fit_before_applying() {
     engine
         .advance_to(end - Duration::from_secs(10), &events, &mut world)
         .unwrap();
-    engine.advance_to(end, &[], &mut world).unwrap_err();
+    engine
+        .advance_to(end, &[donation("third", "sensitivity")], &mut world)
+        .unwrap_err();
     assert_eq!((world.starts, world.restores), (1, 1));
     let reviews = engine.reviews().unwrap();
-    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews.len(), 2);
     assert_eq!(reviews[0].key.operation_id, "second");
+    assert_eq!(reviews[1].key.operation_id, "third");
 }
 
 #[test]
