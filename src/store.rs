@@ -38,6 +38,18 @@ pub(crate) fn changed_one(count: usize) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn require_finished(conn: &Connection) -> Result<(), Error> {
+    let pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE phase != 'done')",
+        [],
+        |r| r.get(0),
+    )?;
+    if pending {
+        return Err("Не завершено восстановление ресурсов".into());
+    }
+    Ok(())
+}
+
 fn donation_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<Key> {
     Ok(Key {
         source: row.get(0)?,
@@ -54,15 +66,21 @@ pub struct Store {
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, Error> {
         fs::create_dir_all(dir)?;
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join("instance.lock"))?;
+        let lock_path = dir.join("instance.lock");
+        let (lock, new_instance) = match fs::File::create_new(&lock_path) {
+            Ok(file) => (file, true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (
+                fs::File::options().read(true).write(true).open(lock_path)?,
+                false,
+            ),
+            Err(error) => return Err(error.into()),
+        };
         lock.try_lock()?;
         let path = dir.join("state.sqlite3");
         let existing = path.try_exists()?;
+        if !existing && !new_instance {
+            return Err("Утрачена история state.sqlite3: требуется вмешательство оператора".into());
+        }
         let mut store = Self {
             conn: Connection::open(path)?,
             _lock: lock,
@@ -76,12 +94,6 @@ impl Store {
                 [],
                 |_| Ok(()),
             )?;
-            if !tx.column_exists(None, "session", "payment_check")? {
-                tx.execute_batch(
-                    "ALTER TABLE session ADD COLUMN payment_check INTEGER NOT NULL
-                     DEFAULT 0 CHECK (payment_check IN (0, 1))",
-                )?;
-            }
         } else {
             tx.execute_batch(include_str!("schema.sql"))?;
         }
@@ -186,6 +198,12 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !tx.column_exists(None, "session", "payment_check")? {
+            tx.execute_batch(
+                "ALTER TABLE session ADD COLUMN payment_check INTEGER NOT NULL
+                 DEFAULT 0 CHECK (payment_check IN (0, 1))",
+            )?;
+        }
         let interrupted: bool = tx.query_row(
             "SELECT clean_exit IS NOT 1 OR EXISTS(SELECT 1 FROM operations WHERE phase != 'done')
              FROM session WHERE id = 1",
@@ -202,15 +220,13 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn end_session(&self) -> Result<(), Error> {
-        let changed = self.conn.execute(
-            "UPDATE session SET clean_exit = 1 WHERE id = 1
-             AND NOT EXISTS(SELECT 1 FROM operations WHERE phase != 'done')",
-            [],
-        )?;
-        if changed != 1 {
-            return Err("Не завершено восстановление ресурсов".into());
-        }
+    pub(crate) fn end_session(&mut self) -> Result<(), Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_finished(&tx)?;
+        changed_one(tx.execute("UPDATE session SET clean_exit = 1 WHERE id = 1", [])?)?;
+        tx.commit()?;
         Ok(())
     }
 

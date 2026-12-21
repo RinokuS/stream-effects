@@ -300,25 +300,108 @@ fn failed_start_never_reopens_group() {
 }
 
 #[test]
-fn failed_clean_exit_closes_admission() {
+fn rejected_session_write_still_restores_both_resources() {
+    for failure in [
+        "CREATE TRIGGER reject_session BEFORE UPDATE ON session
+         BEGIN SELECT RAISE(ABORT, 'session'); END;",
+        // Старая схема доступна для чтения, ALTER TABLE невозможен.
+        "ALTER TABLE session RENAME TO legacy;
+         CREATE VIEW session AS SELECT id, clean_exit FROM legacy;",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = World {
+            screen: 5,
+            mouse: 37,
+            ..World::default()
+        };
+        let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+        engine
+            .advance_to(
+                NOW,
+                &[reward("r", "reward-blur"), payment("p", "sensitivity")],
+                &mut world,
+            )
+            .unwrap();
+        drop(engine);
+        let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        db.execute_batch(failure).unwrap();
+        assert!(Engine::open(dir.path(), &mut world).is_err());
+        assert_eq!((world.screen, world.mouse, world.restores), (5, 37, 2));
+        assert_eq!((world.commands, world.starts), (0, 2));
+        assert_row(
+            &db,
+            "SELECT count(*) = 2 FROM operations WHERE phase = 'active'",
+        );
+    }
+}
+
+#[test]
+fn ignored_waiting_payment_aborts_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::default();
     let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    engine
+        .advance_to(
+            NOW,
+            &[payment("active", "blur"), payment("waiting", "blur")],
+            &mut world,
+        )
+        .unwrap();
+    drop(engine);
     let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
     db.execute_batch(
-        "CREATE TRIGGER reject_clean BEFORE UPDATE ON session
-        WHEN NEW.clean_exit BEGIN SELECT RAISE(ABORT, 'exit'); END;",
+        "CREATE TRIGGER skip_waiting BEFORE UPDATE ON operations
+         WHEN OLD.phase = 'waiting' BEGIN SELECT RAISE(IGNORE); END;",
     )
     .unwrap();
-    engine.shutdown(&mut world).unwrap_err();
+    assert!(Engine::open(dir.path(), &mut world).is_err());
+    assert_row(
+        &db,
+        "SELECT count(*) = 2 FROM operations WHERE phase IN ('active', 'waiting')",
+    );
+    assert_eq!((world.screen, world.restores), (0, 1));
+    db.execute_batch("DROP TRIGGER skip_waiting").unwrap();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
     engine
-        .advance_to(Duration::MAX, &[payment("late", "blur")], &mut world)
-        .unwrap_err();
-    assert!(engine.stopped().unwrap() && world.paused);
-    drop(engine);
-    let engine = Engine::open(dir.path(), &mut world).unwrap();
-    assert_eq!(engine.reviews().unwrap().len(), 1);
-    assert_eq!(world.starts, 0);
+        .advance_to(
+            NOW,
+            &[
+                Event::ManualCheckComplete,
+                Event::Resume,
+                payment("fresh", "blur"),
+            ],
+            &mut world,
+        )
+        .unwrap();
+    engine.advance_to(END, &[], &mut world).unwrap();
+    assert_eq!((world.starts, world.restores), (2, 2));
+    assert_eq!(engine.reviews().unwrap().len(), 2);
+}
+
+#[test]
+fn failed_clean_exit_closes_admission() {
+    for (failure, time) in [("ABORT, 'exit'", Duration::MAX), ("IGNORE", NOW)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = World::default();
+        let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+        let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_clean BEFORE UPDATE ON session
+             WHEN NEW.clean_exit BEGIN SELECT RAISE({failure}); END;",
+        ))
+        .unwrap();
+        engine.shutdown(&mut world).unwrap_err();
+        engine
+            .advance_to(time, &[payment("late", "blur")], &mut world)
+            .unwrap_err();
+        assert!(engine.stopped().unwrap() && world.paused);
+        assert_row(&db, "SELECT NOT clean_exit FROM session");
+        assert!(dir.path().join("payments.jsonl").exists());
+        drop(engine);
+        let engine = Engine::open(dir.path(), &mut world).unwrap();
+        assert_eq!(engine.reviews().unwrap().len(), 1);
+        assert_eq!(world.starts, 0);
+    }
 }
 
 #[test]

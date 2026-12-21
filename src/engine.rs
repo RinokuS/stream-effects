@@ -30,7 +30,6 @@ pub struct Engine {
 impl Engine {
     pub fn open(dir: &Path, world: &mut World) -> Result<Self, Error> {
         let mut store = Store::open(dir)?;
-        store.begin_session()?;
         recovery::recover(&mut store, world)?;
         let mut engine = Self {
             store,

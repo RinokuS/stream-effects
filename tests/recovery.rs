@@ -115,6 +115,29 @@ fn second_instance_cannot_recover_live_session() {
 }
 
 #[test]
+fn missing_database_requires_operator_instead_of_recreating_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::default();
+    let mut engine = Engine::open(dir.path(), &mut world).unwrap();
+    engine
+        .advance_to(NOW, &[reward("paid", "reward-blur")], &mut world)
+        .unwrap();
+    engine.advance_to(END, &[], &mut world).unwrap();
+    engine.shutdown(&mut world).unwrap();
+    drop(engine);
+    let path = dir.path().join("state.sqlite3");
+    std::fs::remove_file(&path).unwrap();
+    for _ in 0..2 {
+        let Err(error) = Engine::open(dir.path(), &mut world) else {
+            panic!("Нельзя принимать покупки при утрате истории");
+        };
+        assert!(error.to_string().contains("оператор"), "{error}");
+        assert!(!path.exists());
+    }
+    assert_eq!(world.starts, 1);
+}
+
+#[test]
 fn legacy_database_with_unfinished_work_requires_permission() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::default();

@@ -1,4 +1,8 @@
-use crate::{Error, Resource, Store, World, executor::restore, store::changed_one};
+use crate::{
+    Error, Resource, Store, World,
+    executor::restore,
+    store::{changed_one, require_finished},
+};
 
 pub(crate) fn recover(store: &mut Store, world: &mut World) -> Result<(), Error> {
     let snapshots = store
@@ -17,7 +21,7 @@ pub(crate) fn recover(store: &mut Store, world: &mut World) -> Result<(), Error>
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Сначала оба отката: запись первого итога может завершиться ошибкой.
+    // Под блокировкой экземпляра вернуть оба ресурса до первой записи в старую БД.
     let mut blocked = Vec::new();
     for (seq, resource, snapshot) in snapshots {
         if restore(world, resource, snapshot).is_err() {
@@ -25,6 +29,7 @@ pub(crate) fn recover(store: &mut Store, world: &mut World) -> Result<(), Error>
         }
     }
 
+    store.begin_session()?;
     let tx = store.conn.transaction()?;
     tx.execute(
         "UPDATE operations SET phase = 'done',
@@ -34,6 +39,8 @@ pub(crate) fn recover(store: &mut Store, world: &mut World) -> Result<(), Error>
          WHERE phase != 'done'",
         [],
     )?;
+    // RAISE(IGNORE) не возвращает ошибку, но не должен оставить прежнюю очередь.
+    require_finished(&tx)?;
     for seq in blocked {
         changed_one(tx.execute(
             "UPDATE operations SET phase = 'blocked' WHERE seq = ?1",
