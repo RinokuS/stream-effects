@@ -32,7 +32,8 @@ CREATE TABLE session (
     stopped INTEGER NOT NULL DEFAULT 0 CHECK (stopped IN (0, 1)),
     original_pause INTEGER CHECK (original_pause IN (0, 1)),
     own_pause INTEGER NOT NULL DEFAULT 0 CHECK (own_pause IN (0, 1)),
-    manual_check INTEGER NOT NULL DEFAULT 0 CHECK (manual_check IN (0, 1))
+    manual_check INTEGER NOT NULL DEFAULT 0 CHECK (manual_check IN (0, 1)),
+    payment_check INTEGER NOT NULL DEFAULT 0 CHECK (payment_check IN (0, 1))
 ) STRICT;
 
 INSERT INTO session (id) VALUES (1);

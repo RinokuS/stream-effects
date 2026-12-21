@@ -43,17 +43,10 @@ impl Running {
         Ok(())
     }
 
-    pub fn finish(
-        self,
-        store: &mut Store,
-        world: &mut World,
-        now: Duration,
-        reason: Option<&str>,
-    ) -> Result<(Key, bool, Option<Purchase>), Error> {
+    pub fn rollback(self, world: &mut World) -> (Key, Resource, bool) {
         let resource = self.preset.resource();
         let blocked = restore(world, resource, self.snapshot).is_err();
-        let next = store.finish(&self.key, resource, now, reason, blocked)?;
-        Ok((self.key, blocked, next))
+        (self.key, resource, blocked)
     }
 }
 

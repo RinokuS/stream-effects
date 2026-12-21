@@ -1,41 +1,78 @@
 use crate::executor::{Running, restore};
 use crate::{
-    Decision, Error, Event, Key, Kind, Purchase, Resource, Review, Store, World, normalize,
-    platform,
+    Decision, Error, Event, Key, Kind, Purchase, Resource, Review, Store, World, journal,
+    normalize, platform, recovery,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 struct Batch {
     stop: bool,
     error: Option<Error>,
+    processed: usize,
+}
+
+enum Session {
+    Open,
+    StorageFailure,
+    Closed,
 }
 
 pub struct Engine {
     store: Store,
     now: Duration,
     running: Vec<Running>,
-    closed: bool,
+    dir: PathBuf,
+    session: Session,
     pub log: Vec<String>,
 }
 
 impl Engine {
     pub fn open(dir: &Path, world: &mut World) -> Result<Self, Error> {
-        let store = Store::open(dir)?;
-        store.require_idle(true)?;
+        let mut store = Store::open(dir)?;
+        store.begin_session()?;
+        recovery::recover(&mut store, world)?;
         let mut engine = Self {
             store,
             now: Duration::ZERO,
             running: Vec::new(),
-            closed: false,
+            dir: dir.into(),
+            session: Session::Open,
             log: Vec::new(),
         };
+        for resource in [Resource::Screen, Resource::Mouse] {
+            if let Some((key, _)) = engine.store.blocked(resource)? {
+                engine.report_restore(&key, true);
+            }
+        }
+        engine.import_payments()?;
+        if engine.store.payment_check()? {
+            engine
+                .log
+                .push("Возможен пропуск платежей: нужна ручная сверка до Resume".into());
+        }
         engine.reconcile(world)?;
         Ok(engine)
     }
 
+    fn import_payments(&mut self) -> Result<Option<Error>, Error> {
+        match journal::import(&self.dir, &mut self.store) {
+            Ok(()) => Ok(None),
+            Err(error) if error.is::<rusqlite::Error>() => Err(error),
+            Err(error) => {
+                self.store.require_payment_check()?;
+                self.log.push(format!("Ошибка резервного журнала: {error}"));
+                Ok(Some(error))
+            }
+        }
+    }
+
     pub fn stopped(&self) -> Result<bool, Error> {
-        self.store.stopped()
+        Ok(matches!(self.session, Session::StorageFailure) || self.store.stopped()?)
+    }
+
+    pub fn manual_check(&self) -> Result<bool, Error> {
+        Ok(matches!(self.session, Session::StorageFailure) || self.store.manual_check()?)
     }
 
     pub fn reviews(&self) -> Result<Vec<Review>, Error> {
@@ -48,7 +85,7 @@ impl Engine {
         events: &[Event],
         world: &mut World,
     ) -> Result<(), Error> {
-        if self.closed {
+        if matches!(self.session, Session::Closed) {
             return Err("Сеанс завершён".into());
         }
         if t < self.now {
@@ -57,8 +94,61 @@ impl Engine {
         let mut batch = Batch {
             stop: events.iter().any(|e| matches!(e, Event::Stop)),
             error: None,
+            processed: 0,
         };
-        let mut deadlines = Ok(());
+        let result = if matches!(self.session, Session::StorageFailure) {
+            Err("Хранилище недоступно до перезапуска".into())
+        } else {
+            self.process(t, events, world, &mut batch)
+        };
+        if let Err(error) = result {
+            self.now = t;
+            self.storage_failure(world, &error);
+            self.backup(&events[batch.processed..])?;
+            return Err(error);
+        }
+        batch.error.map_or(Ok(()), Err)
+    }
+
+    fn storage_failure(&mut self, world: &mut World, error: &Error) {
+        self.session = Session::StorageFailure;
+        world.set_pause(true);
+        for running in std::mem::take(&mut self.running) {
+            let (key, _, blocked) = running.rollback(world);
+            self.report_restore(&key, blocked);
+        }
+        self.log.push(format!("Приём закрыт: {error}"));
+    }
+
+    fn backup(&mut self, events: &[Event]) -> Result<(), Error> {
+        let mut failed = false;
+        for event in events {
+            let Event::Purchase(raw) = event else {
+                continue;
+            };
+            let Ok(Some(p)) = normalize(raw.clone()) else {
+                continue;
+            };
+            if p.key.kind == Kind::Donation {
+                let entry = journal::Backup::new(p, self.now.as_millis());
+                failed |= journal::append(&self.dir, &entry).is_err();
+            }
+        }
+        if failed {
+            let warning = "Отказ БД и резерва: возможен пропуск платежей, нужна ручная сверка";
+            self.log.push(warning.into());
+            return Err(warning.into());
+        }
+        Ok(())
+    }
+
+    fn process(
+        &mut self,
+        t: Duration,
+        events: &[Event],
+        world: &mut World,
+        batch: &mut Batch,
+    ) -> Result<(), Error> {
         while let Some((index, running)) = self
             .running
             .iter()
@@ -70,19 +160,16 @@ impl Engine {
             }
             self.now = running.deadline;
             let running = self.running.remove(index);
-            let result = match self.finish(running, world, None, &mut batch) {
-                Ok(Some(p)) => self.start(p, world, &mut batch),
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
-            };
-            deadlines = deadlines.and(result);
+            if let Some(p) = self.finish(running, world, None, batch)? {
+                self.start(p, world, batch)?;
+            }
         }
         self.now = t;
         if batch.stop {
-            deadlines = deadlines.and(self.stop(world, &mut batch));
+            self.stop(world, batch)?;
         }
-        deadlines?;
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
+            batch.processed = index;
             let raw = match event {
                 Event::Stop => continue,
                 Event::Resume => {
@@ -110,6 +197,12 @@ impl Engine {
                     continue;
                 }
                 Event::ManualCheckComplete => {
+                    if self.store.payment_check()?
+                        && let Some(error) = self.import_payments()?
+                    {
+                        batch.error.get_or_insert(error);
+                        continue;
+                    }
                     self.store.complete_check()?;
                     self.sync_pause(world)?;
                     continue;
@@ -135,6 +228,7 @@ impl Engine {
             let decision = self
                 .store
                 .admit_with(&p, world.disconnected.then_some("offline"))?;
+            batch.processed += 1;
             match decision {
                 Decision::Duplicate | Decision::Waiting | Decision::Review => continue,
                 Decision::Conflict => {
@@ -149,13 +243,13 @@ impl Engine {
                 world.add_reward(&p.key.operation_id, reward_id);
             }
             if decision == Decision::Canceled {
-                self.confirm(world, &p.key, &mut batch)?;
+                self.confirm(world, &p.key, batch)?;
                 continue;
             }
             self.sync_pause(world)?;
-            self.start(p, world, &mut batch)?;
+            self.start(p, world, batch)?;
         }
-        batch.error.map_or(Ok(()), Err)
+        Ok(())
     }
 
     fn start(
@@ -173,9 +267,9 @@ impl Engine {
                 Err(error) => {
                     if p.key.kind == Kind::Donation {
                         self.store.review_unstarted(p.preset.resource())?;
-                        self.sync_pause(world)?;
                     }
                     if invalid_deadline {
+                        self.sync_pause(world)?;
                         batch.error.get_or_insert(error);
                         return Ok(());
                     }
@@ -205,19 +299,12 @@ impl Engine {
 
     fn stop(&mut self, world: &mut World, batch: &mut Batch) -> Result<(), Error> {
         batch.stop = true;
-        let mut result = self.store.stop().and_then(|_| self.sync_pause(world));
-        // Ошибки записи и подтверждения не должны мешать остальным откатам.
-        if result.is_err() {
-            self.closed = true;
-            world.set_pause(true);
+        self.store.stop()?;
+        self.sync_pause(world)?;
+        while let Some(running) = self.running.pop() {
+            self.finish(running, world, Some("stopped"), batch)?;
         }
-        for running in std::mem::take(&mut self.running) {
-            result = result.and(
-                self.finish(running, world, Some("stopped"), batch)
-                    .map(|_| ()),
-            );
-        }
-        result
+        Ok(())
     }
 
     fn finish(
@@ -227,12 +314,17 @@ impl Engine {
         reason: Option<&str>,
         batch: &mut Batch,
     ) -> Result<Option<Purchase>, Error> {
-        let (key, blocked, next) = running.finish(&mut self.store, world, self.now, reason)?;
+        let (key, resource, blocked) = running.rollback(world);
         self.report_restore(&key, blocked);
+        let next = self
+            .store
+            .finish(&key, resource, self.now, reason, blocked)?;
         if key.kind == Kind::Points {
             self.confirm(world, &key, batch)?;
         }
-        self.sync_pause(world)?;
+        if reason != Some("activation_failed") {
+            self.sync_pause(world)?;
+        }
         Ok(next)
     }
 
@@ -257,7 +349,7 @@ impl Engine {
     }
 
     fn sync_pause(&mut self, world: &mut World) -> Result<(), Error> {
-        if self.closed || world.disconnected {
+        if world.disconnected {
             return Ok(());
         }
         let current = world.group_pause();
@@ -302,6 +394,7 @@ impl Engine {
         match platform::deliver(&self.store, world, key) {
             Ok(Some(status)) => self.record(key, &format!("{status} confirmed")),
             Ok(None) => self.record(key, "нет связи, ожидается сверка"),
+            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
             Err(error) => {
                 self.require_check(world, &error)?;
                 self.sync_pause(world)?;
@@ -311,9 +404,17 @@ impl Engine {
         Ok(())
     }
 
-    pub fn shutdown(&mut self, _: &mut World) -> Result<(), Error> {
-        self.store.require_idle(false)?;
-        self.closed = true;
+    pub fn shutdown(&mut self, world: &mut World) -> Result<(), Error> {
+        if !matches!(self.session, Session::Open) {
+            return Err("Сеанс закрыт или хранилище недоступно".into());
+        }
+        if let Err(error) = self.store.end_session() {
+            if error.is::<rusqlite::Error>() {
+                self.storage_failure(world, &error);
+            }
+            return Err(error);
+        }
+        self.session = Session::Closed;
         Ok(())
     }
 }

@@ -20,9 +20,18 @@ fn review_report(engine: &Engine) -> Result<(), Error> {
 fn demo() -> Result<(), Error> {
     let mut world = World::default();
     let mut engine = Engine::open(Path::new(".local/demo"), &mut world)?;
-    if engine.stopped()? {
+    let stopped = engine.stopped()?;
+    let check = engine.manual_check()?;
+    if stopped || check {
+        for line in &engine.log {
+            eprintln!("{line}");
+        }
         review_report(&engine)?;
-        return Err("Сеанс остановлен: требуется команда Resume от оператора".into());
+        engine.shutdown(&mut world)?;
+        if stopped {
+            return Err("Сеанс остановлен: требуется команда Resume от оператора".into());
+        }
+        return Err("Требуется ручная сверка".into());
     }
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?

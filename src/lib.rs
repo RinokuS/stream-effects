@@ -1,7 +1,9 @@
 mod engine;
 mod executor;
+mod journal;
 mod model;
 mod platform;
+mod recovery;
 mod simulator;
 mod store;
 

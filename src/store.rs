@@ -23,7 +23,7 @@ impl Preset {
 }
 
 impl Resource {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Screen => "screen",
             Self::Mouse => "mouse",
@@ -31,9 +31,9 @@ impl Resource {
     }
 }
 
-fn changed_one(count: usize) -> Result<(), Error> {
+pub(crate) fn changed_one(count: usize) -> Result<(), Error> {
     if count != 1 {
-        return Err("Неожиданное состояние операции".into());
+        return Err(rusqlite::Error::StatementChangedRows(count).into());
     }
     Ok(())
 }
@@ -47,16 +47,25 @@ fn donation_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<Key> {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
+    _lock: fs::File,
 }
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, Error> {
         fs::create_dir_all(dir)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("instance.lock"))?;
+        lock.try_lock()?;
         let path = dir.join("state.sqlite3");
         let existing = path.try_exists()?;
         let mut store = Self {
             conn: Connection::open(path)?,
+            _lock: lock,
         };
         let tx = store.conn.transaction()?;
         if existing {
@@ -67,6 +76,12 @@ impl Store {
                 [],
                 |_| Ok(()),
             )?;
+            if !tx.column_exists(None, "session", "payment_check")? {
+                tx.execute_batch(
+                    "ALTER TABLE session ADD COLUMN payment_check INTEGER NOT NULL
+                     DEFAULT 0 CHECK (payment_check IN (0, 1))",
+                )?;
+            }
         } else {
             tx.execute_batch(include_str!("schema.sql"))?;
         }
@@ -167,19 +182,59 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub(crate) fn require_idle(&self, before_reconcile: bool) -> Result<(), Error> {
-        let ready: bool = self.conn.query_row(
-            "SELECT clean_exit AND (?1 OR (NOT manual_check AND (stopped OR NOT own_pause)))
-             AND NOT EXISTS(SELECT 1 FROM operations
-               WHERE phase != 'done' OR (NOT ?1 AND desired IS NOT observed))
+    pub(crate) fn begin_session(&mut self) -> Result<(), Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let interrupted: bool = tx.query_row(
+            "SELECT clean_exit IS NOT 1 OR EXISTS(SELECT 1 FROM operations WHERE phase != 'done')
              FROM session WHERE id = 1",
-            [before_reconcile],
+            [],
             |r| r.get(0),
         )?;
-        if !ready {
-            return Err("Нужна проверка оператора: сеанс не завершён или приём закрыт".into());
+        // После аварии нельзя отличить полный отказ обоих хранилищ от обычного сбоя.
+        changed_one(tx.execute(
+            "UPDATE session SET stopped = stopped OR ?1, manual_check = manual_check OR ?1,
+             payment_check = payment_check OR ?1, clean_exit = 0 WHERE id = 1",
+            [interrupted],
+        )?)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn end_session(&self) -> Result<(), Error> {
+        let changed = self.conn.execute(
+            "UPDATE session SET clean_exit = 1 WHERE id = 1
+             AND NOT EXISTS(SELECT 1 FROM operations WHERE phase != 'done')",
+            [],
+        )?;
+        if changed != 1 {
+            return Err("Не завершено восстановление ресурсов".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn manual_check(&self) -> Result<bool, Error> {
+        Ok(self
+            .conn
+            .query_row("SELECT manual_check FROM session WHERE id = 1", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    pub(crate) fn payment_check(&self) -> Result<bool, Error> {
+        Ok(self
+            .conn
+            .query_row("SELECT payment_check FROM session WHERE id = 1", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    pub(crate) fn require_payment_check(&self) -> Result<(), Error> {
+        changed_one(self.conn.execute(
+            "UPDATE session SET stopped = 1, manual_check = 1, payment_check = 1 WHERE id = 1",
+            [],
+        )?)
     }
 
     pub(crate) fn stopped(&self) -> Result<bool, Error> {
@@ -201,10 +256,10 @@ impl Store {
     }
 
     pub(crate) fn resume(&self) -> Result<(), Error> {
-        changed_one(
-            self.conn
-                .execute("UPDATE session SET stopped = 0 WHERE id = 1", [])?,
-        )
+        changed_one(self.conn.execute(
+            "UPDATE session SET stopped = payment_check WHERE id = 1",
+            [],
+        )?)
     }
 
     pub(crate) fn require_check(&self, current: Option<bool>) -> Result<(), Error> {
@@ -217,10 +272,10 @@ impl Store {
     }
 
     pub(crate) fn complete_check(&self) -> Result<(), Error> {
-        changed_one(
-            self.conn
-                .execute("UPDATE session SET manual_check = 0 WHERE id = 1", [])?,
-        )
+        changed_one(self.conn.execute(
+            "UPDATE session SET manual_check = 0, payment_check = 0 WHERE id = 1",
+            [],
+        )?)
     }
 
     pub(crate) fn sync_pause(&self, current: Option<bool>) -> Result<Option<bool>, Error> {
