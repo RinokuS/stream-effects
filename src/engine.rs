@@ -6,6 +6,8 @@ use crate::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+mod cycle;
+pub use cycle::{Cycle, Input};
 
 struct Batch {
     stop: bool,
@@ -30,9 +32,25 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub fn next_deadline(&self) -> Option<Duration> {
+        self.running.iter().map(|r| r.deadline).min()
+    }
+
     pub fn open(dir: &Path, world: &mut World) -> Result<Self, Error> {
         let mut store = Store::open_for_recovery(dir)?;
-        recovery::recover(&mut store, world).inspect_err(|_| world.set_pause(true))?;
+        recovery::recover(&mut store, world, false).inspect_err(|_| world.set_pause(true))?;
+        let mut engine = Self::local(dir, store)?;
+        engine.import_payments()?;
+        if engine.store.payment_check()? {
+            engine
+                .log
+                .push("Возможен пропуск платежей: нужна ручная сверка до Resume".into());
+        }
+        engine.reconcile(world)?;
+        Ok(engine)
+    }
+
+    fn local(dir: &Path, store: Store) -> Result<Self, Error> {
         let mut engine = Self {
             store,
             now: Duration::ZERO,
@@ -48,13 +66,6 @@ impl Engine {
                 engine.blocked.insert(resource, (key, snapshot));
             }
         }
-        engine.import_payments()?;
-        if engine.store.payment_check()? {
-            engine
-                .log
-                .push("Возможен пропуск платежей: нужна ручная сверка до Resume".into());
-        }
-        engine.reconcile(world)?;
         Ok(engine)
     }
 
@@ -347,10 +358,7 @@ impl Engine {
         reason: Option<&str>,
         batch: &mut Batch,
     ) -> Result<Option<Purchase>, Error> {
-        let (key, resource, blocked) = self.rollback(running, world);
-        let next = self
-            .store
-            .finish(&key, resource, self.now, reason, blocked)?;
+        let (key, next) = self.finish_local(running, world, reason)?;
         if key.kind == Kind::Points {
             self.confirm(world, &key, batch)?;
         }
@@ -358,6 +366,19 @@ impl Engine {
             self.sync_pause(world)?;
         }
         Ok(next)
+    }
+
+    fn finish_local(
+        &mut self,
+        running: Running,
+        world: &mut World,
+        reason: Option<&str>,
+    ) -> Result<(Key, Option<Purchase>), Error> {
+        let (key, resource, blocked) = self.rollback(running, world);
+        let next = self
+            .store
+            .finish(&key, resource, self.now, reason, blocked)?;
+        Ok((key, next))
     }
 
     fn retry_restore(&mut self, world: &mut World, resource: Resource) -> Result<(), Error> {
@@ -423,6 +444,16 @@ impl Engine {
     }
 
     fn record(&mut self, key: &Key, result: &str) {
+        if key.source == "twitch" {
+            if let Ok(Some(row)) = self.store.result(key) {
+                self.log.push(format!(
+                    "{}ms op-{} {result}",
+                    self.now.as_millis(),
+                    row.seq
+                ));
+            }
+            return;
+        }
         self.log
             .push(format!("{}s {key} {result}", self.now.as_secs()));
     }

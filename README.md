@@ -64,8 +64,70 @@ restores the original setting (`restored`) before the simulated platform confirm
 the redemption (`FULFILLED confirmed`). The last line means “Payments to review.”
 An empty list means no payments need attention. Each run creates a new redemption ID.
 
-`demo` is the only CLI command. The [integration tests](#checks) cover donations,
-emergency stops, dropped connections, and storage failures.
+## Streamer.bot: rehearse offline
+
+```sh
+cargo run --locked -- streamerbot test
+```
+
+The client and a simulated server exchange WebSocket frames in memory. Each run
+uses a disposable database and virtual time. It needs no TCP connection, account,
+configuration, password, or input. It exits with an error if the scenario fails or times out.
+Two fictional purchases (A, B) and a duplicate A produce these highlights:
+
+```text
+TEST 0ms op-2 CANCELED confirmed
+TEST 0ms op-1 started
+TEST 10000ms op-1 restored 37
+TEST 10000ms op-1 FULFILLED confirmed
+```
+
+Only a matching update confirms a result. An `ok` reply acknowledges the request.
+The [acceptance protocol](specs/002-streamerbot-integration/quickstart.md) distinguishes three levels:
+
+| Level | Evidence |
+|---|---|
+| Contract tested | Offline tests and two rehearsals. Pause, status, queue and event ordering are simulated facts. |
+| Integration tested | Login and both subscriptions on a real bot, including reconnection. No purchase needed. |
+| Live verified | End-to-end results, pause, stop and recovery on the qualified test channel and bot version. |
+
+### Observe a Streamer.bot test reward
+
+On the machine running Streamer.bot, copy the [fictional configuration](specs/002-streamerbot-integration/contracts/operator.md)
+to `.local/streamerbot/config.json`. Set the channel, reward, group and port for
+an isolated test reward. Omit `actions` for observation. Match `auth` to the server:
+`required` reads `STREAMERBOT_WS_PASSWORD` from the process environment;
+`disabled` requires a server without authentication.
+
+```sh
+cargo run --locked -- streamerbot probe
+```
+
+The client uses only `ws://127.0.0.1:<port>/`. It reports the version, subscription
+gaps and purchase/update pairs by local alias. A synthetic event prints only
+`test event ignored`. Type `quit` to exit. Observation
+never starts an effect, changes a reward, or opens the processing database.
+
+**NO-GO:** `cargo run --locked -- streamerbot run` checks local recovery and
+exits with an error. Its history lives in `.local/streamerbot/`. No real profile
+has passed G1–G5. Rehearsal and observation cannot enable processing.
+
+### Manual reconciliation (offline tests only)
+
+If either status lookup (G6) or complete queue listing (G7) is unavailable, the
+cycle starts closed, including after a disconnect. The following commands are
+tested in the local dispatcher; they are not interactive commands for `test` or `probe`.
+
+1. Under a verified pause, rule out outstanding actions. Use `check` to get the
+   current review number, local operation numbers and saved targets.
+2. Verify each exact reward/redemption pair and its final outcome in Twitch.
+   For example, `resolve 12 7 CANCELED` records a matching outcome for operation
+   7 in review 12 as `manual`, never `confirmed`. Use `FULFILLED` only for that target.
+3. Check the entire queue, cancel missed pending purchases and verify recovery.
+   `checked 12` records completion but keeps admission closed.
+4. Release only a pause you are authorized to remove. `resume 12` separately
+   requires verified release and a reliable boundary for new purchases. Repeat
+   `check` after a stop, queue change or disconnect. Keep admission closed if unsure.
 
 ## How effects work
 
@@ -123,12 +185,8 @@ Cargo runs keep a separate history in `.local/demo/` on your computer.
 `docker compose down` removes the project network and keeps the volume.
 Adding `--volumes` deletes the history as well.
 
-**Networking and Streamer.bot.** The demo runs offline. Compose maps
-`host.docker.internal` to the Docker host for a future WebSocket client. If Streamer.bot
-runs on that host with its default port and path, the client’s address will be
-`ws://host.docker.internal:8080/`. The client initiates the connection, so there’s
-no container port to publish. On Linux, a server bound only to the host’s `127.0.0.1`
-is unreachable via the gateway address. You don’t need to change any bot settings for the demo.
+**Networking.** Docker runs the offline demo. Run `probe` directly on the host;
+container loopback does not reach Streamer.bot on the host.
 
 ## Installation
 
@@ -265,6 +323,7 @@ They leave your demo history untouched.
 | Lost requests or responses and missed redemptions | `cargo test --locked --test reconnect` |
 | Restart recovery, single-instance locking, and write failures | `cargo test --locked --test recovery --test storage_faults` |
 | CLI arguments, output, and exit codes | `cargo test --locked --test cli` |
+| Streamer.bot rehearsal and manual reconciliation | `cargo test --locked --test sb_contract --test sb_manual` |
 
 ## Storage and recovery
 

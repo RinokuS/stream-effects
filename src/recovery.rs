@@ -4,7 +4,11 @@ use crate::{
     store::{changed_one, require_finished},
 };
 
-pub(crate) fn recover(store: &mut Store, world: &mut World) -> Result<(), Error> {
+pub(crate) fn recover(
+    store: &mut Store,
+    world: &mut World,
+    points_only: bool,
+) -> Result<(), Error> {
     let snapshots = store
         .conn
         .prepare(
@@ -29,7 +33,7 @@ pub(crate) fn recover(store: &mut Store, world: &mut World) -> Result<(), Error>
         }
     }
 
-    store.begin_session()?;
+    store.begin_session(points_only)?;
     let tx = store.conn.transaction()?;
     tx.execute(
         "UPDATE operations SET phase = 'done',
@@ -46,6 +50,10 @@ pub(crate) fn recover(store: &mut Store, world: &mut World) -> Result<(), Error>
             "UPDATE operations SET phase = 'blocked' WHERE seq = ?1",
             [seq],
         )?)?;
+    }
+    if points_only {
+        tx.execute("UPDATE session SET manual_check=1 WHERE (SELECT conflict FROM binding WHERE id=1)
+            OR EXISTS(SELECT 1 FROM operations WHERE observed IN ('CANCELED','FULFILLED') AND desired IS NOT observed)",[])?;
     }
     tx.commit()?;
     Ok(())

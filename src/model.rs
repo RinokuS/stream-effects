@@ -2,6 +2,77 @@ use std::time::Duration;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Unfulfilled,
+    Canceled,
+    Fulfilled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Unavailable,
+    Synthetic,
+    Limited {
+        by_id: bool,
+        queue: bool,
+        protected: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pause {
+    pub group: String,
+    pub isolated: bool,
+    pub paused: bool,
+    /// Адаптер доказал авторство именно нашей команды, а не только наличие паузы.
+    pub ours: bool,
+    pub owner: Option<String>,
+    pub protected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    Boundary,
+    ReadPause,
+    Pause,
+    Unpause { owner: String },
+    Read(Purchase),
+    Change(Purchase, Status),
+    Pending(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformRequest {
+    pub epoch: u64,
+    pub id: u64,
+    pub request: Request,
+}
+
+#[derive(Debug, Clone)]
+pub enum Reply {
+    Boundary,
+    Unavailable,
+    Accepted,
+    Pause(Pause),
+    Status {
+        purchase: Purchase,
+        status: Status,
+        settled: bool,
+    },
+    Page {
+        pending: Vec<Purchase>,
+        next: Option<String>,
+        complete: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Inbound {
+    Purchase(Purchase),
+    Update(Purchase, Status),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Points,
@@ -14,7 +85,8 @@ pub enum Resource {
     Mouse,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Preset {
     Blur,
     Sensitivity,

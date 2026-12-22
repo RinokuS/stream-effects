@@ -2,5 +2,8 @@
 !Cargo.toml
 !Cargo.lock
 !LICENSE
-!src/*.rs
+!src/
+src/**
+!src/**/*.rs
 !src/schema.sql
+!src/streamerbot.sql

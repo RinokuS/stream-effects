@@ -1,12 +1,5 @@
-use crate::{Kind, Preset, RawPurchase, Resource};
+use crate::{Kind, Preset, RawPurchase, Resource, Status};
 use std::collections::HashMap;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    Unfulfilled,
-    Canceled,
-    Fulfilled,
-}
 
 #[derive(Default)]
 pub struct World {
