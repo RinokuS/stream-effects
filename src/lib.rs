@@ -4,10 +4,13 @@ mod journal;
 mod model;
 mod platform;
 mod recovery;
+pub mod runtime;
 mod simulator;
 mod store;
+pub mod streamerbot;
 
-pub use engine::Engine;
+pub use engine::{Cycle, Engine, Input};
 pub use model::*;
-pub use simulator::{Status, World};
+pub use platform::PlatformFact;
+pub use simulator::World;
 pub use store::Store;

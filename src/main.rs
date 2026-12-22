@@ -58,11 +58,19 @@ fn demo() -> Result<(), Error> {
 }
 
 fn main() -> ExitCode {
-    if !std::env::args_os().skip(1).eq(["demo"]) {
-        eprintln!("Использование: stream-effects demo");
-        return ExitCode::FAILURE;
-    }
-    match demo() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = if args == ["demo"] {
+        demo()
+    } else if args == ["streamerbot", "test"] {
+        stream_effects::runtime::test()
+    } else if args == ["streamerbot", "probe"] {
+        stream_effects::runtime::probe()
+    } else if args == ["streamerbot", "run"] {
+        stream_effects::runtime::run()
+    } else {
+        Err("Использование: stream-effects demo | streamerbot probe | streamerbot test | streamerbot run".into())
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

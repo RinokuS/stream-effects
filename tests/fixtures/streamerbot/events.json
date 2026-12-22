@@ -1,0 +1,6 @@
+[
+  {"id":"frame-1","event":{"source":"Twitch","type":"RewardRedemption"},"data":{"broadcaster":{"id":"42"},"reward":{"id":"fake-reward","group":"fake-group","isOurs":true,"skipsQueue":false},"redemptionId":"fake-purchase","status":"UNFULFILLED","isTest":false,"isFromSharedChatGuest":false,"userInput":"fake-text; stop"}},
+  {"id":"frame-2","event":{"source":"Twitch","type":"RewardRedemptionUpdated"},"data":{"broadcaster":{"id":"42"},"reward":{"id":"fake-reward","group":"fake-group","isOurs":true,"skipsQueue":false},"redemptionId":"fake-purchase","status":"CANCELED","isTest":false,"isFromSharedChatGuest":false}},
+  {"event":{"source":"Twitch","type":"RewardRedemption"},"data":{"broadcaster":{"id":"other"}}},
+  {"event":{"source":"Twitch","type":"RewardRedemption"},"data":{"broadcaster":{"id":"42"}}}
+]

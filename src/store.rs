@@ -1,3 +1,4 @@
+use crate::streamerbot::Config;
 use crate::{Decision, Error, Key, Kind, Preset, Purchase, Resource, Review};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::fs;
@@ -76,6 +77,13 @@ pub struct Store {
     _lock: fs::File,
 }
 
+pub(crate) struct Operation {
+    pub seq: i64,
+    pub desired: Option<String>,
+    pub observed: Option<String>,
+    pub manually_resolved: bool,
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, Error> {
         let store = Self::open_for_recovery(dir)?;
@@ -89,6 +97,10 @@ impl Store {
 
     // Engine проверяет session в begin_session после возврата читаемых снимков.
     pub(crate) fn open_for_recovery(dir: &Path) -> Result<Self, Error> {
+        Self::open_db(dir, None)
+    }
+
+    pub(crate) fn open_db(dir: &Path, binding: Option<&Config>) -> Result<Self, Error> {
         fs::create_dir_all(dir)?;
         let lock_path = dir.join("instance.lock");
         let (lock, new_instance) = match fs::File::create_new(&lock_path) {
@@ -114,9 +126,105 @@ impl Store {
             tx.prepare("SELECT seq FROM operations")?;
         } else {
             tx.execute_batch(include_str!("schema.sql"))?;
+            if let Some(c) = binding {
+                tx.execute_batch(include_str!("streamerbot.sql"))?;
+                changed_one(tx.execute(
+                    "INSERT INTO binding (id, broadcaster, reward, reward_group, preset)
+                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    params![c.broadcaster_id, c.reward_id, c.group, c.preset.name()],
+                )?)?;
+            }
         }
         tx.commit()?;
         Ok(store)
+    }
+
+    pub(crate) fn verify_binding(&self, c: &Config) -> Result<(), Error> {
+        self.conn
+            .query_row(
+                "SELECT id FROM binding WHERE id = 1 AND broadcaster = ?1 AND reward = ?2
+             AND reward_group = ?3 AND preset = ?4
+             AND NOT EXISTS (SELECT 1 FROM operations WHERE source != 'twitch'
+               OR kind != 'points' OR reward_id IS NOT ?2 OR preset != ?4)",
+                params![c.broadcaster_id, c.reward_id, c.group, c.preset.name()],
+                |_| Ok(()),
+            )
+            .map_err(|_| "Проверьте привязку и историю обработки".into())
+    }
+
+    pub(crate) fn pause(&self) -> Result<(String, Option<String>), Error> {
+        Ok(self.conn.query_row(
+            "SELECT pause_phase,owner FROM binding WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    pub(crate) fn next_review(&self) -> Result<i64, Error> {
+        Ok(self.conn.query_row(
+            "UPDATE binding SET review=review+1 WHERE id=1 RETURNING review",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn resolve(&self, seq: i64, target: &str) -> Result<bool, Error> {
+        Ok(self.conn.execute(
+            "UPDATE operations SET manual_result=?2
+            WHERE seq=?1 AND desired=?2 AND manual_result IS NULL
+            AND (observed IS NULL OR observed='UNFULFILLED')",
+            params![seq, target],
+        )? == 1)
+    }
+
+    pub(crate) fn conflict(&self) -> Result<bool, Error> {
+        Ok(self.conn.query_row(
+            "SELECT conflict OR EXISTS(SELECT 1 FROM operations
+            WHERE observed IN ('CANCELED','FULFILLED') AND desired IS NOT observed)
+            FROM binding WHERE id=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn flag_conflict(&self) -> Result<(), Error> {
+        changed_one(
+            self.conn
+                .execute("UPDATE binding SET conflict=1 WHERE id=1", [])?,
+        )
+    }
+
+    pub(crate) fn save_pause(
+        &self,
+        phase: &str,
+        original: Option<bool>,
+        owner: Option<&str>,
+    ) -> Result<(), Error> {
+        changed_one(self.conn.execute(
+            "UPDATE binding SET pause_phase = ?1, owner = ?3,
+             original_pause = CASE WHEN ?1 = 'uncertain' AND pause_phase != 'none'
+               THEN original_pause ELSE ?2 END WHERE id = 1",
+            params![phase, original, owner],
+        )?)
+    }
+
+    pub(crate) fn result(&self, key: &Key) -> Result<Option<Operation>, Error> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq, desired, observed, manual_result IS NOT NULL FROM operations
+             WHERE source = ?1 AND kind = 'points' AND operation_id = ?2",
+                params![key.source, key.operation_id],
+                |r| {
+                    Ok(Operation {
+                        seq: r.get(0)?,
+                        desired: r.get(1)?,
+                        observed: r.get(2)?,
+                        manually_resolved: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn admit(&mut self, p: &Purchase) -> Result<Decision, Error> {
@@ -155,7 +263,7 @@ impl Store {
             }
         } else {
             let reason: Option<String> = tx.query_row(
-                "SELECT CASE WHEN stopped THEN 'stopped'
+                "SELECT CASE WHEN ?3='missed' THEN 'missed' WHEN stopped THEN 'stopped'
                  WHEN ?2 = 'points' AND ?3 IS NOT NULL THEN ?3
                  WHEN ?2 = 'points' AND manual_check THEN 'manual_check'
                  WHEN EXISTS(SELECT 1 FROM operations
@@ -212,10 +320,37 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub(crate) fn begin_session(&mut self) -> Result<(), Error> {
+    pub(crate) fn begin_session(&mut self, points_only: bool) -> Result<(), Error> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if points_only != tx.table_exists(None, "binding")? {
+            return Err("Не совпадает схема истории".into());
+        }
+        let uncertain = if points_only {
+            // Старая CHECK на pause_phase требует перестроить только binding.
+            if !tx.column_exists(None, "binding", "review")? {
+                tx.execute_batch("ALTER TABLE binding RENAME TO previous_binding")?;
+                tx.execute_batch(include_str!("streamerbot.sql"))?;
+                tx.execute_batch("INSERT INTO binding(id,broadcaster,reward,reward_group,preset,original_pause,pause_phase,owner)
+                     SELECT id,broadcaster,reward,reward_group,preset,original_pause,pause_phase,owner FROM previous_binding;
+                     DROP TABLE previous_binding;")?;
+            }
+            tx.prepare("SELECT manual_result FROM operations")?;
+            changed_one(tx.execute(
+                "UPDATE binding SET owner = NULL,
+                 pause_phase = CASE WHEN pause_phase = 'none' THEN 'none' ELSE 'uncertain' END
+                 WHERE id = 1",
+                [],
+            )?)?;
+            tx.query_row(
+                "SELECT pause_phase='uncertain' FROM binding WHERE id=1",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
         if !tx.column_exists(None, "session", "payment_check")? {
             tx.execute_batch(
                 "ALTER TABLE session ADD COLUMN payment_check INTEGER NOT NULL
@@ -230,9 +365,9 @@ impl Store {
         )?;
         // После аварии нельзя отличить полный отказ обоих хранилищ от обычного сбоя.
         changed_one(tx.execute(
-            "UPDATE session SET stopped = stopped OR ?1, manual_check = manual_check OR ?1,
-             payment_check = payment_check OR ?1, clean_exit = 0 WHERE id = 1",
-            [interrupted],
+            "UPDATE session SET stopped = stopped OR ?1, manual_check = manual_check OR ?1 OR ?2,
+             payment_check = payment_check OR ?3, clean_exit = 0 WHERE id = 1",
+            [interrupted, uncertain, interrupted && !points_only],
         )?)?;
         tx.commit()?;
         Ok(())
@@ -394,7 +529,7 @@ impl Store {
              review = CASE WHEN kind = 'donation' THEN ?6 IS NOT NULL END,
              ended_ms = ?4, elapsed_ms = CASE WHEN ?5 = 'done' THEN ?4 - started_ms END
              WHERE source = ?1 AND kind = ?2 AND operation_id = ?3
-             AND (phase = 'active' OR (phase = 'armed' AND ?6 IS NOT NULL))",
+             AND (phase = 'active' OR (phase IN ('armed','reserved') AND ?6 IS NOT NULL))",
             params![
                 key.source,
                 key.kind.name(),
@@ -480,10 +615,16 @@ impl Store {
     }
 
     pub(crate) fn unconfirmed(&self) -> Result<Vec<Key>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT source, operation_id FROM operations WHERE kind = 'points'
-             AND desired IS NOT NULL AND desired IS NOT observed ORDER BY seq",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare(if self.conn.table_exists(None, "binding")? {
+                "SELECT source, operation_id FROM operations WHERE kind='points'
+             AND desired IS NOT NULL AND desired IS NOT observed
+             AND (manual_result IS NULL OR observed IN ('CANCELED','FULFILLED')) ORDER BY seq"
+            } else {
+                "SELECT source, operation_id FROM operations WHERE kind = 'points'
+             AND desired IS NOT NULL AND desired IS NOT observed ORDER BY seq"
+            })?;
         let keys = stmt.query_map([], |r| {
             Ok(Key {
                 source: r.get(0)?,

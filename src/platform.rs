@@ -1,4 +1,135 @@
 use crate::{Decision, Error, Key, Status, Store, World, normalize};
+use crate::{PlatformRequest, Profile, Purchase, Request};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+impl Profile {
+    pub(crate) fn by_id(self) -> bool {
+        matches!(self, Self::Synthetic | Self::Limited { by_id: true, .. })
+    }
+
+    pub(crate) fn manual(self) -> bool {
+        matches!(
+            self,
+            Self::Limited { by_id: false, .. } | Self::Limited { queue: false, .. }
+        )
+    }
+
+    pub(crate) fn protected(self) -> bool {
+        matches!(
+            self,
+            Self::Synthetic
+                | Self::Limited {
+                    protected: true,
+                    ..
+                }
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Scan {
+    pub known: VecDeque<Key>,
+    pub retry: Vec<Purchase>,
+    pub pages: BTreeMap<String, Purchase>,
+    pub events: BTreeMap<String, Purchase>,
+    pub finals: HashSet<Key>,
+    pub cursors: HashSet<String>,
+    pub changed: bool,
+    pub issue: bool,
+}
+
+impl Status {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Unfulfilled => "UNFULFILLED",
+            Self::Canceled => "CANCELED",
+            Self::Fulfilled => "FULFILLED",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Exchange {
+    pub epoch: u64,
+    sequence: u64,
+    queue: VecDeque<PlatformRequest>,
+    sent: HashMap<u64, (Request, std::time::Duration)>,
+    awaiting: HashMap<Key, std::time::Duration>,
+}
+
+impl Exchange {
+    pub fn idle(&self) -> bool {
+        self.sent.is_empty() && self.awaiting.is_empty() && self.queue.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.sent.clear();
+        self.awaiting.clear();
+    }
+    pub fn push(&mut self, request: Request) -> bool {
+        if self.queue.iter().any(|q| q.request == request)
+            || self.sent.values().any(|(q, _)| q == &request)
+        {
+            return true;
+        }
+        if self.queue.len() + self.sent.len() + self.awaiting.len() >= 64 {
+            return false;
+        }
+        self.sequence += 1;
+        self.queue.push_back(PlatformRequest {
+            epoch: self.epoch,
+            id: self.sequence,
+            request,
+        });
+        true
+    }
+    pub fn pop(&mut self, now: std::time::Duration) -> Option<PlatformRequest> {
+        let q = self.queue.pop_front()?;
+        self.sent.insert(
+            q.id,
+            (
+                q.request.clone(),
+                now.saturating_add(std::time::Duration::from_secs(5)),
+            ),
+        );
+        Some(q)
+    }
+    pub fn timeout(&self) -> Option<std::time::Duration> {
+        self.sent
+            .values()
+            .map(|(_, deadline)| *deadline)
+            .chain(self.awaiting.values().copied())
+            .min()
+    }
+    pub fn accepted(&mut self, key: Key, now: std::time::Duration) {
+        self.awaiting
+            .insert(key, now.saturating_add(std::time::Duration::from_secs(5)));
+    }
+    pub fn cancel_release(&mut self) {
+        self.queue
+            .retain(|q| !matches!(q.request, Request::Unpause { .. }));
+    }
+    pub fn take(&mut self, id: u64) -> Option<Request> {
+        self.sent.remove(&id).map(|(q, _)| q)
+    }
+    pub fn sent(&self, id: u64) -> Option<&Request> {
+        self.sent.get(&id).map(|(q, _)| q)
+    }
+    pub fn cancel_change(&mut self, key: &Key) {
+        self.awaiting.remove(key);
+        self.queue
+            .retain(|q| !matches!(&q.request,Request::Change(p,_) if &p.key==key))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PlatformFact {
+    Subscribed(crate::Profile),
+    Event(crate::Inbound),
+    OtherReward(Key),
+    Reply(u64, crate::Reply),
+    Disconnected,
+}
 
 pub(crate) fn deliver(
     store: &Store,

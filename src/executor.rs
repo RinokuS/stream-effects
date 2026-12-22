@@ -43,6 +43,11 @@ impl Running {
         Ok(())
     }
 
+    pub fn verified_at(&mut self, now: Duration) -> Result<(), Error> {
+        self.deadline = Self::deadline(now, self.preset)?;
+        Ok(())
+    }
+
     pub fn rollback(self, world: &mut World) -> (Key, Resource, Option<i32>) {
         let resource = self.preset.resource();
         let blocked = restore(world, resource, self.snapshot).is_err();

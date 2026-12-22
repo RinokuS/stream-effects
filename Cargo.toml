@@ -6,9 +6,12 @@ edition = "2024"
 rust-version = "1.89"
 
 [dependencies]
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[dev-dependencies]
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util", "test-util"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tempfile = "3"

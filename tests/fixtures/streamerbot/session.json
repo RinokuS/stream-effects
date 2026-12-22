@@ -1,0 +1,8 @@
+{
+  "Hello":{"request":"Hello","info":{"version":"1.0.0"}},
+  "Authenticate":{"status":"ok"},
+  "GetBroadcaster":{"status":"ok","connected":["twitch"],"platforms":{"twitch":{"broadcastUserId":42}}},
+  "GetActions":{"status":"ok","actions":[{"id":"a","enabled":true},{"id":"b","enabled":true},{"id":"c","enabled":true},{"id":"d","enabled":true}]},
+  "GetEvents":{"status":"ok","events":{"twitch":["RewardRedemption","RewardRedemptionUpdated"]}},
+  "Subscribe":{"status":"ok","events":{"Twitch":["RewardRedemption","RewardRedemptionUpdated"]}}
+}
