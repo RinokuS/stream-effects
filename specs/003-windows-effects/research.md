@@ -6,15 +6,17 @@
 [`DWMWA_USE_HOSTBACKDROPBRUSH`](https://learn.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute)
 на своём окне. На потоке с очередью диспетчера создать
 [DesktopWindowTarget](https://learn.microsoft.com/windows/uwp/composition/using-the-visual-layer-with-win32)
-и растянутый на доступную поверхность `SpriteVisual` с
-[CreateHostBackdropBrush](https://learn.microsoft.com/uwp/api/windows.ui.composition.compositor.createhostbackdropbrush).
+и растянутый на доступную поверхность `SpriteVisual`. Кисть
+[CreateHostBackdropBrush](https://learn.microsoft.com/uwp/api/windows.ui.composition.compositor.createhostbackdropbrush)
+служит входом [фильтра GaussianBlur](https://learn.microsoft.com/uwp/api/windows.ui.composition.compositionbackdropbrush).
+Назначить спрайту `CompositionEffectBrush` после проверки загрузки фильтра.
 Удерживать объекты до снятия. Проверять доступность эффектов прозрачности
 и ошибки инициализации; при известной недоступности отказать, не менять настройки.
 
 **Почему.** Композитор берёт фон до отрисовки своего окна; приложение
-не читает пиксели. В [реализации WinUI](https://github.com/microsoft/microsoft-ui-xaml/blob/v2.8.6/dev/Materials/Acrylic/AcrylicBrush.cpp#L825-L846)
-отмечено, что оболочка уже размывает такой фон. Это свидетельство поведения,
-не гарантия радиуса или результата для конкретной игры. Политики экономии
+не читает пиксели. На первом стенде Windows 11 прямая установка фоновой
+кисти дала технический старт без видимого размытия. Поведение оболочки
+не гарантирует фильтрацию в нашем окне. Политики экономии
 энергии и прозрачности влияют на эффект.
 
 **Вместо этого** готовый [Acrylic](https://learn.microsoft.com/windows/apps/design/style/acrylic#usability-and-adaptability)
@@ -42,7 +44,11 @@
 [RegisterHotKey](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-registerhotkey)
 с запретом автоповтора. Обязательная эксклюзивная регистрация обоих
 сочетаний до старта также исключает параллельную пробу на рабочем столе.
-Удерживать до снятия. Обрабатывать сообщения с ограничением работы за такт;
+Удерживать до снятия. При отсутствии сообщения проверять текущее состояние
+сочетаний через [GetAsyncKeyState](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getasynckeystate):
+выбор только по новому нажатию F8, стоп также по удержанию F9 с модификаторами.
+Если ОС не даёт прочитать состояние, автоматического выбора нет.
+Обрабатывать сообщения с ограничением работы за такт;
 ожидание с тайм-аутом, а не блокирующее ожидание первого ввода.
 
 ## Время жизни и сменное содержимое

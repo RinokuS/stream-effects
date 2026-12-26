@@ -209,6 +209,18 @@ fn repeated_selection_and_preparation_do_not_change_the_display_interval() {
 }
 
 #[test]
+fn missing_hotkey_message_requires_a_fresh_f8_with_modifiers() {
+    let mut keys = Selection::new(true);
+    assert!(!keys.pressed(true, true)); // F8 удерживается с предыдущего запуска.
+    assert!(!keys.pressed(false, false));
+    assert!(!keys.pressed(true, false));
+    assert!(!keys.pressed(true, true)); // Нажали модификаторы после F8.
+    assert!(!keys.pressed(false, true));
+    assert!(keys.pressed(true, true));
+    assert!(!keys.pressed(true, true));
+}
+
+#[test]
 fn selection_at_timeout_is_too_late() {
     let mut host = Desktop {
         select: 30_000,

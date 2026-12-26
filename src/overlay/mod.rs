@@ -30,6 +30,21 @@ enum Key {
 
 const STOP: &str = "Прервано: стоп оператора";
 
+struct Selection {
+    f8_down: bool,
+}
+
+impl Selection {
+    fn new(f8_down: bool) -> Self {
+        Self { f8_down }
+    }
+
+    fn pressed(&mut self, f8_down: bool, ctrl_alt: bool) -> bool {
+        let was_down = std::mem::replace(&mut self.f8_down, f8_down);
+        ctrl_alt && f8_down && !was_down
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Focus<W> {
     #[default]
@@ -122,14 +137,16 @@ fn present<H: Host>(
     content: impl Content<H::Surface>,
     confirmed: &mut bool,
 ) -> Outcome {
-    host.report("За 30 с выберите активное окно игры: Ctrl+Alt+F8. Стоп: Ctrl+Alt+F9")?;
+    host.report("За 30 с выберите активное окно игры: удерживайте Ctrl+Alt+F8 полсекунды. Стоп: Ctrl+Alt+F9")?;
     let deadline = host.now() + TIMEOUT;
     let (target, initial) = loop {
         let selected = host.poll()?;
         let now = host.now();
         if now >= deadline {
             host.check()?;
-            return Err("Отказ: время выбора игры истекло");
+            return Err(
+                "Отказ: за 30 с не получено Ctrl+Alt+F8. Попробуйте удержать сочетание в окне без рамки",
+            );
         }
         if let Some(selected) = selected {
             break selected;

@@ -1,4 +1,6 @@
-use super::{Area, Content, Focus, Host, INVALID, Key, LOST, Outcome, STOP, UNSUPPORTED, run};
+use super::{
+    Area, Content, Focus, Host, INVALID, Key, LOST, Outcome, STOP, Selection, UNSUPPORTED, run,
+};
 use std::cell::Cell;
 use std::io::Write;
 use std::mem::size_of;
@@ -331,7 +333,24 @@ struct Desktop {
     instance: HINSTANCE,
     stop: HWND,
     layer: Option<HWND>,
+    selection: Selection,
     clock: std::time::Instant,
+}
+
+fn down(key: VIRTUAL_KEY) -> bool {
+    // SAFETY: читаем только старший бит состояния фиксированной виртуальной клавиши.
+    unsafe { GetAsyncKeyState(key.0.into()) < 0 }
+}
+
+fn ctrl_alt() -> bool {
+    down(VK_CONTROL) && down(VK_MENU) && !down(VK_SHIFT) && !down(VK_LWIN) && !down(VK_RWIN)
+}
+
+fn select_foreground() -> Outcome<(Target, Area)> {
+    // SAFETY: заимствованный HWND используется только для запросов.
+    let window = unsafe { GetForegroundWindow() };
+    FOCUS.set(Focus::Watching(window));
+    candidate(window).ok_or(INVALID)
 }
 
 impl Desktop {
@@ -358,6 +377,7 @@ impl Desktop {
                 instance,
                 stop,
                 layer: None,
+                selection: Selection::new(down(VK_F8)),
                 clock: std::time::Instant::now(),
             })
         }
@@ -403,6 +423,9 @@ impl Host for Desktop {
     }
 
     fn check(&self) -> Outcome {
+        if down(VK_F9) && ctrl_alt() {
+            return Err(STOP);
+        }
         let mut msg = MSG::default();
         // SAFETY: отдельное служебное окно позволяет забрать стоп даже из-за потока повторов F8.
         unsafe {
@@ -434,9 +457,7 @@ impl Host for Desktop {
                     WM_HOTKEY if msg.hwnd == self.stop => return Err(STOP),
                     WM_HOTKEY if msg.wParam.0 == usize::from(VK_F8.0) => {
                         if FOCUS.get() == Focus::Waiting {
-                            let window = GetForegroundWindow();
-                            FOCUS.set(Focus::Watching(window));
-                            selected = Some(candidate(window).ok_or(INVALID)?);
+                            selected = Some(select_foreground()?);
                         }
                     }
                     _ => {
@@ -444,6 +465,10 @@ impl Host for Desktop {
                     }
                 }
             }
+        }
+        // В полноэкранной игре WM_HOTKEY может не дойти до очереди пробы.
+        if FOCUS.get() == Focus::Waiting && self.selection.pressed(down(VK_F8), ctrl_alt()) {
+            selected = Some(select_foreground()?);
         }
         self.check()?;
         Ok(selected)

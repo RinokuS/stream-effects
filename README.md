@@ -73,7 +73,8 @@ with transparency enabled. From PowerShell, with the game open:
 cargo run --locked -- windows blur
 ```
 
-Within **30 seconds**, focus the game and press **Ctrl+Alt+F8**. The overlay
+Within **30 seconds**, focus the game and hold **Ctrl+Alt+F8** for half a second.
+If selection times out in fullscreen, retry in borderless mode. The overlay
 follows the client area for **10 seconds** from technical start. Repeating the
 shortcut does not extend it. **Ctrl+Alt+F9** stops the trial, even while waiting.
 Losing focus, minimizing or closing the game also ends it. Run the command

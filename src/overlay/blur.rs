@@ -1,9 +1,102 @@
 use super::{Content, Outcome, Size, windows::Surface};
-use windows::UI::{Composition::SpriteVisual, ViewManagement::UISettings};
-use windows::core::Interface;
+use windows::Foundation::{IPropertyValue, PropertyValue};
+use windows::Graphics::Effects::{
+    IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
+};
+use windows::UI::Composition::{
+    CompositionEffectBrush, CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter,
+    Compositor, SpriteVisual,
+};
+use windows::UI::ViewManagement::UISettings;
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL};
+use windows::Win32::Graphics::Direct2D::{
+    CLSID_D2D1GaussianBlur, Common::D2D1_BORDER_MODE_HARD, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
+};
+use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
+};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, implement};
 use windows_numerics::Vector2;
 
 const UNAVAILABLE: &str = "Отказ: недоступно системное размытие, проверьте прозрачность Windows";
+const SOURCE: &str = "Backdrop";
+
+// Windows Composition запрашивает описание фильтра Direct2D, не сами пиксели.
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct Gaussian {
+    source: CompositionEffectSourceParameter,
+}
+
+impl IGraphicsEffectSource_Impl for Gaussian_Impl {}
+
+impl IGraphicsEffect_Impl for Gaussian_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok("Blur".into())
+    }
+
+    fn SetName(&self, _: &HSTRING) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for Gaussian_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1GaussianBlur)
+    }
+
+    fn GetNamedPropertyMapping(
+        &self,
+        _: &PCWSTR,
+        _: *mut u32,
+        _: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        // Нет анимируемых свойств, все параметры заданы по индексу.
+        Err(E_INVALIDARG.into())
+    }
+
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(3)
+    }
+
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        match index {
+            0 => PropertyValue::CreateSingle(18.0),
+            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32),
+            2 => PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD.0 as u32),
+            _ => return Err(E_INVALIDARG.into()),
+        }?
+        .cast()
+    }
+
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index != 0 {
+            return Err(E_INVALIDARG.into());
+        }
+        self.source.cast()
+    }
+}
+
+fn gaussian() -> Result<IGraphicsEffect> {
+    Ok(Gaussian {
+        source: CompositionEffectSourceParameter::Create(&SOURCE.into())?,
+    }
+    .into())
+}
+
+fn blur_brush(compositor: &Compositor) -> Result<CompositionEffectBrush> {
+    let factory = compositor.CreateEffectFactory(&gaussian()?)?;
+    let brush = factory.CreateBrush()?;
+    if factory.LoadStatus()? != CompositionEffectFactoryLoadStatus::Success {
+        return Err(E_FAIL.into());
+    }
+    let backdrop = compositor.CreateHostBackdropBrush()?;
+    brush.SetSourceParameter(&SOURCE.into(), &backdrop)?;
+    Ok(brush)
+}
 
 #[derive(Default)]
 pub(super) struct Blur {
@@ -28,10 +121,8 @@ impl Content<Surface> for Blur {
             .compositor
             .CreateSpriteVisual()
             .map_err(|_| UNAVAILABLE)?;
-        let brush = surface
-            .compositor
-            .CreateHostBackdropBrush()
-            .map_err(|_| UNAVAILABLE)?;
+        let brush = blur_brush(&surface.compositor)
+            .map_err(|_| "Отказ: не удалось создать фильтр GaussianBlur для фона окна")?;
         sprite.SetBrush(&brush).map_err(|_| UNAVAILABLE)?;
         sprite.SetSize(dimensions(size)).map_err(|_| UNAVAILABLE)?;
         surface.target.SetRoot(&sprite).map_err(|_| UNAVAILABLE)?;
@@ -40,7 +131,11 @@ impl Content<Surface> for Blur {
             .Root()
             .and_then(|v| v.cast::<SpriteVisual>())
             .map_err(|_| UNAVAILABLE)?;
-        if root != sprite || sprite.Brush().is_err() || !sprite.IsVisible().unwrap_or(false) {
+        let mounted = root
+            .Brush()
+            .and_then(|b| b.cast::<CompositionEffectBrush>())
+            .map_err(|_| UNAVAILABLE)?;
+        if root != sprite || mounted != brush || !sprite.IsVisible().unwrap_or(false) {
             return Err(UNAVAILABLE);
         }
         self.mounted = Some((settings, sprite));
@@ -57,5 +152,27 @@ impl Content<Surface> for Blur {
             sprite.SetSize(size).map_err(|_| UNAVAILABLE)?;
         }
         Ok(())
+    }
+}
+
+#[test]
+fn compositor_receives_a_nonzero_gaussian_filter_with_the_host_input() {
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+    // SAFETY: отдельный тестовый поток; COM-ссылки освобождаются до RoUninitialize.
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+        {
+            let effect = gaussian().unwrap();
+            let graph: IGraphicsEffectD2D1Interop = effect.cast().unwrap();
+            assert_eq!(graph.GetEffectId().unwrap(), CLSID_D2D1GaussianBlur);
+            assert_eq!(graph.GetSourceCount().unwrap(), 1);
+            let source: CompositionEffectSourceParameter =
+                graph.GetSource(0).unwrap().cast().unwrap();
+            assert_eq!(source.Name().unwrap(), "Backdrop");
+            assert!(graph.GetProperty(0).unwrap().GetSingle().unwrap() > 0.0);
+            assert_eq!(graph.GetProperty(2).unwrap().GetUInt32().unwrap(), 1);
+            assert!(graph.GetSource(1).is_err());
+        }
+        RoUninitialize();
     }
 }
