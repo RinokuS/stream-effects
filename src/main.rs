@@ -61,6 +61,8 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = if args == ["demo"] {
         demo()
+    } else if args == ["windows", "blur"] {
+        stream_effects::overlay::blur()
     } else if args == ["streamerbot", "test"] {
         stream_effects::runtime::test()
     } else if args == ["streamerbot", "probe"] {
@@ -68,7 +70,7 @@ fn main() -> ExitCode {
     } else if args == ["streamerbot", "run"] {
         stream_effects::runtime::run()
     } else {
-        Err("Использование: stream-effects demo | streamerbot probe | streamerbot test | streamerbot run".into())
+        Err("Использование: stream-effects demo | windows blur | streamerbot probe | streamerbot test | streamerbot run".into())
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -17,7 +17,7 @@ saves the original settings, and verifies that they’ve been restored before ma
 a redemption as fulfilled.
 
 > [!NOTE]
-> **This prototype is a simulator.** The demo models a redemption and a screen
+> **The demo is a simulator.** It models a redemption and a screen
 > blur in memory. It leaves your display, mouse settings, points, and money untouched.
 > You can run it without Twitch, Streamer.bot, credentials, or administrator privileges.
 
@@ -63,6 +63,27 @@ The demo uses a **virtual clock**, so you won’t have to wait 10 seconds. The s
 restores the original setting (`restored`) before the simulated platform confirms
 the redemption (`FULFILLED confirmed`). The last line means “Payments to review.”
 An empty list means no payments need attention. Each run creates a new redemption ID.
+
+## Local blur on Windows 11 x64
+
+Only `stream-effects windows blur` requests a real overlay. Use a local desktop
+with transparency enabled. From PowerShell, with the game open:
+
+```powershell
+cargo run --locked -- windows blur
+```
+
+Within **30 seconds**, focus the game and press **Ctrl+Alt+F8**. The overlay
+follows the client area for **10 seconds** from technical start. Repeating the
+shortcut does not extend it. **Ctrl+Alt+F9** stops the trial, even while waiting.
+Losing focus, minimizing or closing the game also ends it. Run the command
+again for a new trial. Linux and Docker cannot display the effect.
+
+Exit code 0 means the timer elapsed and removal was verified. Check live blur,
+focus and controls on the player's monitor. Exclusive fullscreen may bypass
+the overlay. Record OBS game, window and display capture separately in the
+[acceptance matrix](specs/003-windows-effects/quickstart.md). No game mode has
+been visually verified yet. The trial is independent of purchases and Streamer.bot.
 
 ## Streamer.bot: rehearse offline
 

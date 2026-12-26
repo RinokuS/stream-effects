@@ -2,6 +2,7 @@ mod engine;
 mod executor;
 mod journal;
 mod model;
+pub mod overlay;
 mod platform;
 mod recovery;
 pub mod runtime;
