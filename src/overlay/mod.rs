@@ -18,7 +18,7 @@ pub fn blur() -> Result<(), Error> {
 
 pub fn blur_with_debug(debug: bool) -> Result<(), Error> {
     #[cfg(windows)]
-    return windows::probe(blur::Blur::default(), debug).map_err(Into::into);
+    return windows::probe(blur::Blur::new(debug), debug).map_err(Into::into);
     #[cfg(not(windows))]
     {
         let _ = debug;

@@ -204,6 +204,9 @@ fn trial(content: impl Content<Surface>, debug: bool) -> Outcome {
     // SAFETY: читаем только число активных мониторов рабочего стола.
     let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
     desktop.report(format_args!("Экранов: {count}"));
+    if debug {
+        desktop.report("Поверх размытия слева сверху ожидается малиновая метка 32×32 пикселя");
+    }
     let result = run(&mut desktop, content);
     // SAFETY: служебное окно создано на этом потоке, регистрация клавиш завершена.
     let closed = unsafe { DestroyWindow(desktop.stop) }.map_err(|_| WINDOW_ERROR);

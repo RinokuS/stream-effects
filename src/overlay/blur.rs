@@ -3,6 +3,7 @@ use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
 };
+use windows::UI::Color;
 use windows::UI::Composition::{
     CompositionEffectBrush, CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter,
     Compositor, SpriteVisual,
@@ -98,9 +99,31 @@ fn blur_brush(compositor: &Compositor) -> Result<CompositionEffectBrush> {
     Ok(brush)
 }
 
-#[derive(Default)]
+fn add_marker(compositor: &Compositor, sprite: &SpriteVisual) -> Result<()> {
+    let marker = compositor.CreateSpriteVisual()?;
+    let brush = compositor.CreateColorBrushWithColor(Color {
+        A: 255,
+        R: 255,
+        G: 0,
+        B: 102,
+    })?;
+    marker.SetBrush(&brush)?;
+    marker.SetSize(dimensions((32, 32)))?;
+    sprite.Children()?.InsertAtTop(&marker)
+}
+
 pub(super) struct Blur {
+    debug: bool,
     mounted: Option<(UISettings, SpriteVisual)>,
+}
+
+impl Blur {
+    pub(super) fn new(debug: bool) -> Self {
+        Self {
+            debug,
+            mounted: None,
+        }
+    }
 }
 
 fn dimensions((width, height): Size) -> Vector2 {
@@ -125,6 +148,10 @@ impl Content<Surface> for Blur {
             .map_err(|_| "Отказ: не удалось создать фильтр GaussianBlur для фона окна")?;
         sprite.SetBrush(&brush).map_err(|_| UNAVAILABLE)?;
         sprite.SetSize(dimensions(size)).map_err(|_| UNAVAILABLE)?;
+        if self.debug {
+            add_marker(&surface.compositor, &sprite)
+                .map_err(|_| "Отказ: не удалось создать малиновую метку")?;
+        }
         surface.target.SetRoot(&sprite).map_err(|_| UNAVAILABLE)?;
         let root = surface
             .target

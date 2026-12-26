@@ -16,19 +16,26 @@ fn rejection(args: &[&str]) -> String {
 
 #[test]
 fn overlay_only_accepts_the_exact_command() {
-    for args in [&["unknown"][..], &["blur", "extra"]] {
+    for args in [
+        &["unknown"][..],
+        &["blur", "extra"],
+        &["blur", "--debug", "extra"],
+        &["blur", "--debug", "--debug"],
+    ] {
         let error = rejection(args);
         assert!(error.starts_with("Использование:"));
-        assert!(error.contains("windows blur"));
-        assert!(!error.contains(args.last().unwrap()));
+        assert!(error.contains("windows blur [--debug]"));
+        assert!(!error.contains("unknown") && !error.contains("extra"));
     }
 }
 
 #[cfg(not(windows))]
 #[test]
 fn overlay_refuses_unsupported_platform() {
-    let error = rejection(&["blur"]);
-    assert!(error.starts_with("Отказ:"));
-    assert!(error.contains("Windows 11 x64"));
-    assert!(!error.contains("Использование:"));
+    for args in [&["blur"][..], &["blur", "--debug"]] {
+        let error = rejection(args);
+        assert!(error.starts_with("Отказ:"));
+        assert!(error.contains("Windows 11 x64"));
+        assert!(!error.contains("Использование:"));
+    }
 }

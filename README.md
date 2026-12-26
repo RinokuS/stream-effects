@@ -73,12 +73,23 @@ with transparency enabled. From PowerShell, with the game open:
 cargo run --locked -- windows blur
 ```
 
-Within **30 seconds**, focus the game and hold **Ctrl+Alt+F8** for half a second.
-If selection times out in fullscreen, retry in borderless mode. The overlay
-follows the client area for **10 seconds** from technical start. Repeating the
-shortcut does not extend it. **Ctrl+Alt+F9** stops the trial, even while waiting.
+Within **30 seconds**, focus the game and press **F8**. Press **F9** to stop,
+even while waiting. Use both keys without modifiers. The overlay follows the
+client area for **10 seconds** from technical start. Repeating F8 does not extend it.
 Losing focus, minimizing or closing the game also ends it. Run the command
 again for a new trial. Linux and Docker cannot display the effect.
+
+Live messages on stderr show elapsed time, how F8/F9 was received, monitor count,
+target and overlay bounds, monitor bounds and scale (DPI), filter setup, timer
+start and why the trial ended. If F8 times out in fullscreen, no overlay was
+created. Retry in borderless mode.
+
+To check overlay visibility, run `cargo run --locked -- windows blur --debug`
+on each monitor in turn. Only this mode reports the executable name (no path)
+on the first F8, or `имя недоступно` if unavailable. Look for a bright raspberry
+square (32×32 physical pixels) at the top left of the same overlay, above the blur.
+If only the square appears, check the backdrop and blur filter. If neither appears,
+check the selected window, overlay and monitor in the log.
 
 Exit code 0 means the timer elapsed and removal was verified. Check live blur,
 focus and controls on the player's monitor. Exclusive fullscreen may bypass
