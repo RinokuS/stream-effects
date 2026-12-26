@@ -38,6 +38,8 @@ struct Desktop {
     fail_create: bool,
     fail_place: Option<u64>,
     debug: bool,
+    styles: (Option<bool>, Option<bool>),
+    style_reads: Cell<usize>,
     orders: VecDeque<(Option<bool>, u64)>,
     measured: Vec<u64>,
     raised: Vec<u64>,
@@ -191,6 +193,12 @@ impl Host for Desktop {
     }
     fn debug(&self) -> bool {
         self.debug
+    }
+    fn topmost(&self, target: &Self::Target) -> (Option<bool>, Option<bool>) {
+        assert_eq!(*target, (1, 2));
+        assert!(self.debug && self.layer);
+        self.style_reads.set(self.style_reads.get() + 1);
+        self.styles
     }
     fn above(&mut self, target: &Self::Target) -> Option<bool> {
         assert_eq!(*target, (1, 2));
@@ -912,6 +920,69 @@ fn correct_order_is_checked_every_100_ms_without_raising_or_repeated_logs() {
         let lines = host.messages();
         let reports = lines.iter().filter(|s| s.contains("выше цели")).count();
         assert_eq!(reports, usize::from(debug));
+        let flags: Vec<_> = lines.iter().filter(|s| s.contains("TOPMOST")).collect();
+        assert_eq!(host.style_reads.get(), usize::from(debug));
+        assert_eq!(flags.len(), usize::from(debug));
+        if debug {
+            assert!(flags[0].contains("TOPMOST: слой — неизвестно, цель — неизвестно"));
+        }
+    }
+}
+
+#[test]
+fn debug_distinguishes_raise_failure_from_a_successful_call_with_no_effect() {
+    for fail_raise in [false, true] {
+        let mut host = Desktop {
+            debug: true,
+            styles: (Some(true), Some(false)),
+            orders: [(Some(false), 0), (Some(false), 0)].into(),
+            fail_raise,
+            ..Default::default()
+        };
+        assert!(run(&mut host, Still).unwrap_err().starts_with("Отказ"));
+        assert_eq!(host.raised, [0]);
+        assert_eq!(host.removed, [0]);
+        let lines = host.messages();
+        assert!(!lines.iter().any(|s| s.contains("Технический старт")));
+        assert!(
+            lines
+                .iter()
+                .any(|s| s.ends_with("TOPMOST: слой — да, цель — нет"))
+        );
+        if fail_raise {
+            assert_eq!(host.measured, [0]);
+            assert!(lines.iter().any(|s| s.ends_with("SetWindowPos: отказ")));
+            assert!(!lines.iter().any(|s| s.contains("После коррекции")));
+        } else {
+            assert_eq!(host.measured, [0, 0]);
+            let call = lines
+                .iter()
+                .position(|s| s.ends_with("SetWindowPos: успех"))
+                .expect("нет результата SetWindowPos");
+            assert!(
+                lines[call + 1..]
+                    .iter()
+                    .any(|s| s.contains("После коррекции слой ниже цели"))
+            );
+            assert!(!lines.iter().any(|s| s.contains("HRESULT")));
+        }
+    }
+}
+
+#[test]
+fn ordinary_correction_has_no_debug_reports() {
+    let mut host = Desktop {
+        orders: [(Some(false), 0)].into(),
+        ..Default::default()
+    };
+    run(&mut host, Still).unwrap();
+    assert_eq!(host.raised, [0]);
+    for line in host.messages() {
+        assert!(
+            !line.contains("TOPMOST")
+                && !line.contains("SetWindowPos")
+                && !line.contains("коррекции")
+        );
     }
 }
 
@@ -941,6 +1012,7 @@ fn order_is_restored_before_start_and_again_while_stationary_without_extending_t
     for phase in [&lines[..start], &lines[start..]] {
         assert_eq!(phase.iter().filter(|s| s.contains("ниже цели")).count(), 1);
         assert_eq!(phase.iter().filter(|s| s.contains("выше цели")).count(), 1);
+        assert_eq!(phase.iter().filter(|s| s.contains("TOPMOST")).count(), 2);
     }
 }
 

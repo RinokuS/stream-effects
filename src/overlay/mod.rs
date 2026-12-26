@@ -274,6 +274,30 @@ trait Host {
     fn create(&mut self, area: Area) -> Outcome<Self::Surface>;
     fn place(&mut self, area: Area) -> Outcome;
     fn debug(&self) -> bool;
+    fn topmost(&self, target: &Self::Target) -> (Option<bool>, Option<bool>);
+    fn report_order(&self, target: &Self::Target, above: Option<bool>, corrected: bool) {
+        let stage = if corrected {
+            "После коррекции"
+        } else {
+            "Порядок:"
+        };
+        let order = match above {
+            Some(true) => "слой выше цели",
+            Some(false) => "слой ниже цели",
+            None => "порядок неизвестен",
+        };
+        let flag = |value| match value {
+            Some(true) => "да",
+            Some(false) => "нет",
+            None => "неизвестно",
+        };
+        let (layer, target) = self.topmost(target);
+        self.report(format_args!(
+            "{stage} {order}. TOPMOST: слой — {}, цель — {}",
+            flag(layer),
+            flag(target)
+        ));
+    }
     fn above(&mut self, target: &Self::Target) -> Option<bool>;
     fn raise(&mut self) -> bool;
     fn remove(&mut self) -> bool;
@@ -305,7 +329,7 @@ fn ensure_order<H: Host>(
             HIDDEN,
         )
     };
-    let measure = |host: &mut H| {
+    let measure = |host: &mut H, corrected: bool| {
         let above = host.above(target);
         let current = host.target_area(target);
         let visible = host.visible(area);
@@ -313,28 +337,29 @@ fn ensure_order<H: Host>(
         if (current? != area && deadline.is_none()) || !visible {
             return Err(hidden);
         }
+        if host.debug() && (deadline.is_none() || corrected || above == Some(false)) {
+            host.report_order(target, above, corrected);
+            host.check()?;
+        }
         above.ok_or(unknown)
     };
-    if measure(host)? {
-        if host.debug() && deadline.is_none() {
-            host.report("Порядок: слой выше цели");
-        }
+    if measure(host, false)? {
         return Ok(());
     }
-    if host.debug() {
-        host.report("Порядок: слой ниже цели");
-    }
-    host.check()?;
     if deadline.is_some_and(|end| host.now() >= end) {
         return Ok(());
     }
     let raised = host.raise();
-    host.check()?;
-    if !raised || !measure(host)? {
-        return Err(failed);
-    }
     if host.debug() {
-        host.report("После коррекции слой выше цели");
+        host.report(if raised {
+            "SetWindowPos: успех"
+        } else {
+            "SetWindowPos: отказ"
+        });
+    }
+    host.check()?;
+    if !raised || !measure(host, true)? {
+        return Err(failed);
     }
     Ok(())
 }

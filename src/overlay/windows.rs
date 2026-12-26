@@ -10,7 +10,10 @@ use windows::System::DispatcherQueueController;
 use windows::UI::Composition::{Compositor, Desktop::DesktopWindowTarget};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::{
-    Foundation::{COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{
+        COLORREF, ERROR_SUCCESS, GetLastError, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT,
+        RECT, SetLastError, WPARAM,
+    },
     Graphics::{
         Dwm::*,
         Gdi::{
@@ -329,6 +332,7 @@ fn create_window(instance: HINSTANCE, area: Area) -> Outcome<HWND> {
     unsafe {
         CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_TOPMOST
                 | WS_EX_LAYERED
                 | WS_EX_TRANSPARENT
                 | WS_EX_NOACTIVATE
@@ -603,6 +607,16 @@ impl Host for Desktop {
 
     fn debug(&self) -> bool {
         self.debug
+    }
+
+    fn topmost(&self, target: &Self::Target) -> (Option<bool>, Option<bool>) {
+        // SAFETY: читаем только стили заимствованных HWND; ноль без ошибки — допустимый стиль.
+        let read = |window| unsafe {
+            SetLastError(ERROR_SUCCESS);
+            let style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+            (style != 0 || GetLastError() == ERROR_SUCCESS).then_some(style & WS_EX_TOPMOST.0 != 0)
+        };
+        (self.layer.and_then(read), read(target.0))
     }
 
     fn above(&mut self, target: &Target) -> Option<bool> {
