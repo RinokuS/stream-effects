@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
+use std::io::Read;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration as D;
@@ -14,7 +15,8 @@ type Surface = Rc<RefCell<Vec<(Size, u128, u128)>>>;
 
 #[derive(Default)]
 struct Desktop {
-    output: OnceCell<(SyncSender<String>, Receiver<String>)>,
+    output: OnceCell<SyncSender<String>>,
+    lines: OnceCell<Receiver<String>>,
     ms: u64,
     steps: VecDeque<u64>,
     check_delay: Cell<u64>,
@@ -44,7 +46,18 @@ struct Desktop {
 
 impl Desktop {
     fn messages(&self) -> Vec<String> {
-        self.output.get().unwrap().1.try_iter().collect()
+        self.lines.get().unwrap().try_iter().collect()
+    }
+
+    fn session(mut self, cleanup: Outcome) -> (Result<(), Error>, Vec<String>) {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let result = with_diagnostics(writer, move |diagnostics| {
+            self.output.set(diagnostics.output).unwrap();
+            run(&mut self, Still).and(cleanup)
+        });
+        let mut log = String::new();
+        reader.read_to_string(&mut log).unwrap();
+        (result, log.lines().map(str::to_owned).collect())
     }
 }
 
@@ -52,7 +65,11 @@ impl Host for Desktop {
     type Target = (u32, u32);
     type Surface = Surface;
     fn output(&self) -> &SyncSender<String> {
-        &self.output.get_or_init(|| sync_channel(32)).0
+        self.output.get_or_init(|| {
+            let (output, lines) = sync_channel(32);
+            self.lines.set(lines).unwrap();
+            output
+        })
     }
     fn reserve(&mut self, key: Key) -> Outcome {
         if self.busy == Some(key) {
@@ -441,14 +458,41 @@ fn removal_failure_overrides_timeout_stop_and_failed_start() {
 }
 
 #[test]
+fn elapsed_duration_does_not_announce_success_before_windows_cleanup() {
+    for failure in ["служебное окно", "очередь Windows"] {
+        let (result, lines) = Desktop::default().session(Err(failure));
+        assert_eq!(result.unwrap_err().to_string(), failure);
+        assert!(!lines.iter().any(|line| line.contains("Завершено")));
+        assert!(lines.last().unwrap().contains(failure));
+    }
+}
+
+#[test]
+fn stop_and_removal_errors_are_reported_once_even_if_cleanup_fails() {
+    for (fail_remove, reason) in [(false, STOP), (true, REMOVAL)] {
+        let host = Desktop {
+            stop: Some(50),
+            fail_remove,
+            ..Default::default()
+        };
+        let (result, lines) = host.session(Err("очередь Windows"));
+        let error = result.unwrap_err();
+        assert!(error.is::<Reported>());
+        assert_eq!(error.to_string(), reason);
+        assert_eq!(lines.iter().filter(|line| line.contains(reason)).count(), 1);
+        assert!(lines.last().unwrap().contains(reason));
+    }
+}
+
+#[test]
 fn operator_can_distinguish_waiting_technical_start_completion_and_interruption() {
-    let mut host = Desktop {
+    let host = Desktop {
         select: 3,
         preparation: 5,
         ..Default::default()
     };
-    run(&mut host, Still).unwrap();
-    let messages = host.messages();
+    let (result, messages) = host.session(Ok(()));
+    result.unwrap();
     let hint = &messages[0];
     for text in ["F8", "F9", "30"] {
         assert!(hint.contains(text));
@@ -469,7 +513,7 @@ fn operator_can_distinguish_waiting_technical_start_completion_and_interruption(
         && line.contains("10 с")
         && line.contains("игрок")));
     let end = messages.last().unwrap();
-    assert!(end.contains("[10008 мс]"));
+    assert!(end.contains("мс]"));
     assert!(end.contains("Завершено"));
     assert!(
         messages
@@ -477,28 +521,30 @@ fn operator_can_distinguish_waiting_technical_start_completion_and_interruption(
             .any(|line| line.contains("[10008 мс] Слой снят"))
     );
 
-    let mut host = Desktop {
+    let host = Desktop {
         stop: Some(50),
         ..Default::default()
     };
-    assert!(run(&mut host, Still).unwrap_err().starts_with("Прервано"));
-    assert!(host.messages().last().unwrap().contains("стоп"));
-    let mut host = Desktop {
+    let (result, lines) = host.session(Ok(()));
+    assert!(result.unwrap_err().to_string().starts_with("Прервано"));
+    assert!(lines.last().unwrap().contains("стоп"));
+    let host = Desktop {
         select: 30_000,
         ..Default::default()
     };
-    assert!(run(&mut host, Still).unwrap_err().starts_with("Отказ"));
-    assert!(host.messages().last().unwrap().contains("Отказ"));
+    let (result, lines) = host.session(Ok(()));
+    assert!(result.unwrap_err().to_string().starts_with("Отказ"));
+    assert!(lines.last().unwrap().contains("Отказ"));
 }
 
 #[test]
 fn rejected_selection_still_reports_the_key_before_the_reason() {
-    let mut host = Desktop {
+    let host = Desktop {
         change: Some((0, None)),
         ..Default::default()
     };
-    assert_eq!(run(&mut host, Still), Err(INVALID));
-    let lines = host.messages();
+    let (result, lines) = host.session(Ok(()));
+    assert_eq!(result.unwrap_err().to_string(), INVALID);
     assert!(lines[1].contains("F8: сообщение"));
     assert!(lines.last().unwrap().contains(INVALID));
 }
@@ -547,8 +593,10 @@ fn debug_selection_only_reports_a_safe_executable_basename() {
 #[test]
 fn stalled_reader_cannot_hold_the_layer_or_hotkeys() {
     for stop in [None, Some(13)] {
+        let (output, lines) = sync_channel(1);
         let mut host = Desktop {
-            output: OnceCell::from(sync_channel(1)),
+            output: OnceCell::from(output),
+            lines: OnceCell::from(lines),
             stop,
             ..Default::default()
         };

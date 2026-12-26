@@ -1,11 +1,10 @@
 use super::{
-    Area, Content, Focus, Host, INVALID, Key, LOST, Outcome, STOP, Screen, Selection,
-    TimedSelection, UNSUPPORTED, executable_name, run,
+    Area, Content, Diagnostics, Error, Focus, Host, INVALID, Key, LOST, Outcome, STOP, Screen,
+    Selection, TimedSelection, UNSUPPORTED, executable_name, run, with_diagnostics,
 };
 use std::cell::Cell;
-use std::io::Write;
 use std::mem::size_of;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::{Compositor, Desktop::DesktopWindowTarget};
@@ -78,9 +77,9 @@ fn supported() -> bool {
     }
 }
 
-pub(super) fn probe(content: impl Content<Surface>, debug: bool) -> Outcome {
+pub(super) fn probe(content: impl Content<Surface>, debug: bool) -> Result<(), Error> {
     if !supported() {
-        return Err(UNSUPPORTED);
+        return Err(UNSUPPORTED.into());
     }
     // Новые точки входа отсутствуют в ранних Windows 10, где должны работать demo и репетиция.
     type SetDpi = unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
@@ -104,9 +103,11 @@ pub(super) fn probe(content: impl Content<Surface>, debug: bool) -> Outcome {
     let previous = unsafe { set_dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // DPI_AWARENESS_CONTEXT_UNAWARE (-1) допустим, ошибку обозначает только NULL.
     let result = if previous.0.is_null() {
-        Err("Отказ: недоступны физические координаты окна")
+        Err("Отказ: недоступны физические координаты окна".into())
     } else {
-        let result = session(&core, content, debug);
+        let result = with_diagnostics(std::io::stderr(), |diagnostics| {
+            session(&core, content, debug, diagnostics)
+        });
         // SAFETY: возвращаем полученный на этом потоке контекст после снятия окон.
         unsafe { set_dpi(previous) };
         result
@@ -116,7 +117,12 @@ pub(super) fn probe(content: impl Content<Surface>, debug: bool) -> Outcome {
     result
 }
 
-fn session(core: &Owned<HMODULE>, content: impl Content<Surface>, debug: bool) -> Outcome {
+fn session(
+    core: &Owned<HMODULE>,
+    content: impl Content<Surface>,
+    debug: bool,
+    diagnostics: Diagnostics,
+) -> Outcome {
     type CreateQueue =
         unsafe extern "system" fn(DispatcherQueueOptions, *mut *mut std::ffi::c_void) -> HRESULT;
     let options = DispatcherQueueOptions {
@@ -134,7 +140,7 @@ fn session(core: &Owned<HMODULE>, content: impl Content<Surface>, debug: bool) -
             .and_then(|| Type::from_abi(raw))
             .map_err(|_| WINDOW_ERROR)?
     };
-    let result = trial(content, debug);
+    let result = trial(content, debug, diagnostics);
     let closed = shutdown(&queue).map_err(|_| "Ошибка завершения очереди Windows");
     result.and(closed)
 }
@@ -171,7 +177,7 @@ unsafe extern "system" fn focus_changed(
     FOCUS.set(FOCUS.get().changed(window));
 }
 
-fn trial(content: impl Content<Surface>, debug: bool) -> Outcome {
+fn trial(content: impl Content<Surface>, debug: bool, diagnostics: Diagnostics) -> Outcome {
     FOCUS.set(Focus::Waiting);
     // SAFETY: OUTOFCONTEXT доставляет события в наш поток; Owned снимает подписку там же.
     let hook = unsafe {
@@ -188,19 +194,7 @@ fn trial(content: impl Content<Surface>, debug: bool) -> Outcome {
     if hook.is_invalid() {
         return Err("Отказ: недоступно наблюдение за фокусом игры");
     }
-    let (output, lines) = sync_channel::<String>(32);
-    let (done, drained) = sync_channel(1);
-    std::thread::Builder::new()
-        .spawn(move || {
-            for line in lines {
-                if writeln!(std::io::stderr(), "{line}").is_err() {
-                    break;
-                }
-            }
-            let _ = done.send(());
-        })
-        .map_err(|_| "Отказ: не удалось запустить вывод диагностики")?;
-    let mut desktop = Desktop::new(debug, output)?;
+    let mut desktop = Desktop::new(debug, diagnostics)?;
     // SAFETY: читаем только число активных мониторов рабочего стола.
     let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
     desktop.report(format_args!("Экранов: {count}"));
@@ -210,11 +204,6 @@ fn trial(content: impl Content<Surface>, debug: bool) -> Outcome {
     let result = run(&mut desktop, content);
     // SAFETY: служебное окно создано на этом потоке, регистрация клавиш завершена.
     let closed = unsafe { DestroyWindow(desktop.stop) }.map_err(|_| WINDOW_ERROR);
-    if !desktop.has_layer() {
-        drop(desktop);
-        // Даём читателю дописать итог только после снятия и освобождения клавиш.
-        let _ = drained.recv_timeout(Duration::from_millis(50));
-    }
     result.and(closed)
 }
 
@@ -395,9 +384,8 @@ struct Desktop {
     layer: Option<HWND>,
     selection: Selection,
     debug: bool,
-    output: SyncSender<String>,
+    diagnostics: Diagnostics,
     screen: Option<Screen>,
-    clock: std::time::Instant,
 }
 
 fn down(key: VIRTUAL_KEY) -> bool {
@@ -431,7 +419,7 @@ fn screen(window: HWND) -> Screen {
 }
 
 impl Desktop {
-    fn new(debug: bool, output: SyncSender<String>) -> Outcome<Self> {
+    fn new(debug: bool, diagnostics: Diagnostics) -> Outcome<Self> {
         // SAFETY: класс принадлежит процессу, служебное окно не имеет видимой поверхности.
         unsafe {
             let instance = register_class()?;
@@ -456,9 +444,8 @@ impl Desktop {
                 layer: None,
                 selection: Selection::new(down(VK_F8)),
                 debug,
-                output,
+                diagnostics,
                 screen: None,
-                clock: std::time::Instant::now(),
             })
         }
     }
@@ -485,7 +472,7 @@ impl Host for Desktop {
     type Target = Target;
 
     fn output(&self) -> &SyncSender<String> {
-        &self.output
+        &self.diagnostics.output
     }
 
     fn reserve(&mut self, key: Key) -> Outcome {
@@ -561,7 +548,7 @@ impl Host for Desktop {
     }
 
     fn now(&self) -> Duration {
-        self.clock.elapsed()
+        self.diagnostics.clock.elapsed()
     }
 
     fn wait(&mut self, timeout: Duration) {

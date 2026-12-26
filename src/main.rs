@@ -78,11 +78,71 @@ fn main() -> ExitCode {
     } else {
         Err("Использование: stream-effects demo | windows blur [--debug] | streamerbot probe | streamerbot test | streamerbot run | donations test | donations probe".into())
     };
+    exit_code(result)
+}
+
+fn exit_code(result: Result<(), Error>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.is::<stream_effects::overlay::Reported>() => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[test]
+fn blocked_overlay_stderr_cannot_prevent_exit() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    use stream_effects::overlay::Reported;
+
+    const CASE: &str = "STREAM_EFFECTS_TEST_BLOCKED_STDERR";
+    if let Ok(case) = std::env::var(CASE) {
+        let (ready, locked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stderr = std::io::stderr().lock();
+            ready.send(()).unwrap();
+            loop {
+                stderr.write_all(&[0; 8192]).unwrap();
+            }
+        });
+        locked.recv().unwrap();
+        let message = match case.as_str() {
+            "stop" => "Прервано: стоп оператора",
+            "removal" => "Ошибка снятия слоя",
+            _ => unreachable!(),
+        };
+        assert_eq!(exit_code(Err(Reported(message).into())), ExitCode::FAILURE);
+        std::process::exit(1);
+    }
+
+    for case in ["stop", "removal"] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "blocked_overlay_stderr_cannot_prevent_exit",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(1), "{case}");
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(2) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{case}: процесс завис при занятом stderr");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }

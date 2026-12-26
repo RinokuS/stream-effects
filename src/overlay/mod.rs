@@ -2,8 +2,9 @@
 
 use crate::{Error, Preset};
 use std::fmt;
-use std::sync::mpsc::SyncSender;
-use std::time::Duration;
+use std::io::Write;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod blur;
@@ -12,13 +13,25 @@ mod tests;
 #[cfg(windows)]
 mod windows;
 
+/// Сообщение передано потоку диагностики, повторная запись в stderr может зависнуть.
+#[derive(Debug)]
+pub struct Reported(pub &'static str);
+
+impl fmt::Display for Reported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Reported {}
+
 pub fn blur() -> Result<(), Error> {
     blur_with_debug(false)
 }
 
 pub fn blur_with_debug(debug: bool) -> Result<(), Error> {
     #[cfg(windows)]
-    return windows::probe(blur::Blur::new(debug), debug).map_err(Into::into);
+    return windows::probe(blur::Blur::new(debug), debug);
     #[cfg(not(windows))]
     {
         let _ = debug;
@@ -40,6 +53,47 @@ enum Key {
 }
 
 const STOP: &str = "Прервано: стоп оператора";
+
+#[derive(Clone)]
+struct Diagnostics {
+    output: SyncSender<String>,
+    clock: Instant,
+}
+
+fn with_diagnostics(
+    mut writer: impl Write + Send + 'static,
+    session: impl FnOnce(Diagnostics) -> Outcome,
+) -> Result<(), Error> {
+    let (output, lines) = sync_channel::<String>(32);
+    let (done, drained) = sync_channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            for line in lines {
+                if writeln!(writer, "{line}").is_err() {
+                    break;
+                }
+            }
+            let _ = done.send(());
+        })
+        .map_err(|_| "Отказ: не удалось запустить вывод диагностики")?;
+    let diagnostics = Diagnostics {
+        output,
+        clock: Instant::now(),
+    };
+    let result = session(diagnostics.clone());
+    let message = result.err().unwrap_or("Завершено: прошло 10 с");
+    report(&diagnostics.output, diagnostics.clock.elapsed(), message);
+    drop(diagnostics);
+    // Если слой мог остаться, последняя страховка — немедленный выход процесса.
+    if result != Err(REMOVAL) {
+        let _ = drained.recv_timeout(Duration::from_millis(50));
+    }
+    result.map_err(|message| Reported(message).into())
+}
+
+fn report(output: &SyncSender<String>, elapsed: Duration, line: impl fmt::Display) {
+    let _ = output.try_send(format!("[{} мс] {line}", elapsed.as_millis()));
+}
 
 struct Selection {
     f8_down: bool,
@@ -123,9 +177,7 @@ trait Host {
     type Surface;
     fn output(&self) -> &SyncSender<String>;
     fn report(&self, line: impl fmt::Display) {
-        let _ = self
-            .output()
-            .try_send(format!("[{} мс] {line}", self.now().as_millis()));
+        report(self.output(), self.now(), line);
     }
     fn report_selection(&self, source: &str, debug: bool, lookup: impl FnOnce() -> Option<String>) {
         self.report(format_args!("F8: {source}"));
@@ -195,9 +247,7 @@ fn run<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
         }
         released.and(result)
     });
-    let result = result.and(host.release(Key::Stop));
-    host.report(result.err().unwrap_or("Завершено: прошло 10 с"));
-    result
+    result.and(host.release(Key::Stop))
 }
 
 fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
