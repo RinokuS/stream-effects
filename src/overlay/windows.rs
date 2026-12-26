@@ -354,8 +354,12 @@ fn surface(window: HWND, diagnostics: Diagnostics) -> windows::core::Result<Surf
     let interop: ICompositorDesktopInterop = compositor.cast()?;
     // SAFETY: скрытое окно и композитор принадлежат текущему потоку.
     let target = unsafe {
-        SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA)?;
-        interop.CreateDesktopWindowTarget(window, true)?
+        SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA).inspect_err(|e| {
+            diagnostics.report_hresult("SetLayeredWindowAttributes", e.code().0)
+        })?;
+        interop
+            .CreateDesktopWindowTarget(window, true)
+            .inspect_err(|e| diagnostics.report_hresult("CreateDesktopWindowTarget", e.code().0))?
     };
     Ok(Surface {
         window,

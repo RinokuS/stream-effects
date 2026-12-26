@@ -320,6 +320,21 @@ fn debug_commit_runs_once_after_show_and_never_delays_removal() {
 }
 
 #[test]
+fn surface_errors_report_only_the_operation_and_numeric_hresult() {
+    let (output, lines) = sync_channel(2);
+    let log = Diagnostics {
+        output,
+        clock: Instant::now(),
+    };
+    log.report_hresult("SetLayeredWindowAttributes", 0x80070057u32 as i32);
+    log.report_hresult("CreateDesktopWindowTarget", 0x80004005u32 as i32);
+    let messages: Vec<_> = lines.try_iter().collect();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].ends_with("мс] SetLayeredWindowAttributes: HRESULT=0x80070057"));
+    assert!(messages[1].ends_with("мс] CreateDesktopWindowTarget: HRESULT=0x80004005"));
+}
+
+#[test]
 fn failed_commit_reports_hresult_and_interrupts_without_confirmation() {
     let mut host = Desktop::default();
     let content = DeferredCommit::new(&host, true, Err(0x80004005u32 as i32));
@@ -611,12 +626,9 @@ fn removal_failure_overrides_timeout_stop_and_failed_start() {
         };
         let error = run(&mut host, Still).unwrap_err();
         assert!(error.contains("Ошибка снятия") && error.contains("проверьте экран"));
-        assert!(
-            !host
-                .messages()
-                .iter()
-                .any(|line| line.contains("Завершено"))
-        );
+        let lines = host.messages();
+        assert!(lines.last().unwrap().contains(REMOVAL));
+        assert!(!lines.iter().any(|line| line.contains("Завершено")));
         assert_eq!(host.removed.len(), 1);
         assert!(host.held.is_empty());
         assert!(run(&mut host, Still).is_err());

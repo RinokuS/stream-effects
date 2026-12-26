@@ -64,6 +64,10 @@ impl Diagnostics {
     fn report(&self, line: impl fmt::Display) {
         report(&self.output, self.clock.elapsed(), line);
     }
+
+    fn report_hresult(&self, operation: &'static str, code: i32) {
+        self.report(format_args!("{operation}: HRESULT=0x{code:08X}"));
+    }
 }
 
 fn with_diagnostics(
@@ -87,11 +91,10 @@ fn with_diagnostics(
         clock: Instant::now(),
     };
     let result = session(diagnostics.clone());
-    let message = result.err().unwrap_or("Завершено: прошло 10 с");
-    diagnostics.report(message);
-    drop(diagnostics);
-    // Если слой мог остаться, последняя страховка — немедленный выход процесса.
+    // Об ошибке снятия уже сообщил run; не задерживаем выход процесса.
     if result != Err(REMOVAL) {
+        diagnostics.report(result.err().unwrap_or("Завершено: прошло 10 с"));
+        drop(diagnostics);
         let _ = drained.recv_timeout(Duration::from_millis(50));
     }
     result.map_err(|message| Reported(message).into())
@@ -191,7 +194,7 @@ impl<A> Commit<A> {
         poll: impl FnOnce(&A) -> Result<bool, i32>,
     ) -> Outcome {
         let failed = |code: i32| {
-            log.report(format_args!("RequestCommitAsync: HRESULT=0x{code:08X}"));
+            log.report_hresult("RequestCommitAsync", code);
             "Прервано: ошибка отправки изменений композитору"
         };
         if matches!(self, Self::Request) {
@@ -281,11 +284,14 @@ fn run<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
     let result = host.reserve(Key::Select).and_then(|_| {
         let result = present(host, content);
         let had_layer = host.has_layer();
-        let removed = !had_layer || host.remove();
+        let removal = if had_layer && !host.remove() {
+            host.report(REMOVAL);
+            Err(REMOVAL)
+        } else {
+            Ok(())
+        };
         let released = host.release(Key::Select);
-        if !removed {
-            return Err(REMOVAL);
-        }
+        removal?;
         if had_layer {
             host.report("Слой снят");
         }
