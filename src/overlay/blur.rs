@@ -1,4 +1,4 @@
-use super::{Content, Outcome, Size, windows::Surface};
+use super::{Commit, Content, Outcome, Size, windows::Surface};
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
@@ -10,7 +10,7 @@ use windows::UI::Composition::{
     SpriteVisual,
 };
 use windows::UI::ViewManagement::UISettings;
-use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, E_UNEXPECTED};
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, Common::D2D1_BORDER_MODE_HARD, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
 };
@@ -18,6 +18,7 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
     GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, implement};
+use windows_future::{AsyncStatus, IAsyncAction};
 use windows_numerics::Vector2;
 
 const UNAVAILABLE: &str = "Отказ: недоступно системное размытие, проверьте прозрачность Windows";
@@ -139,15 +140,28 @@ fn add_marker(compositor: &Compositor, sprite: &SpriteVisual) -> Result<()> {
     sprite.Children()?.InsertAtTop(&marker)
 }
 
+fn commit_finished(action: &IAsyncAction) -> Result<bool> {
+    let status = action.Status()?;
+    if status == AsyncStatus::Started {
+        return Ok(false);
+    }
+    action.GetResults()?;
+    if status != AsyncStatus::Completed {
+        action.ErrorCode()?.ok()?;
+        return Err(E_UNEXPECTED.into());
+    }
+    Ok(true)
+}
+
 pub(super) struct Blur {
-    debug: bool,
+    commit: Commit<IAsyncAction>,
     mounted: Option<(UISettings, SpriteVisual, CompositionEffectFactory)>,
 }
 
 impl Blur {
     pub(super) fn new(debug: bool) -> Self {
         Self {
-            debug,
+            commit: Commit::new(debug),
             mounted: None,
         }
     }
@@ -174,7 +188,7 @@ impl Content<Surface> for Blur {
         let (factory, brush) = blur_brush(surface)?;
         checked(surface, "SetBrush", sprite.SetBrush(&brush))?;
         sprite.SetSize(dimensions(size)).map_err(|_| UNAVAILABLE)?;
-        if self.debug {
+        if matches!(self.commit, Commit::Request) {
             add_marker(&surface.compositor, &sprite)
                 .map_err(|_| "Отказ: не удалось создать малиновую метку")?;
         }
@@ -216,7 +230,7 @@ impl Content<Surface> for Blur {
         }
     }
 
-    fn update(&mut self, size: Size, _: std::time::Duration) -> Outcome {
+    fn update(&mut self, surface: &Surface, size: Size, _: std::time::Duration) -> Outcome {
         let (settings, sprite, _) = self.mounted.as_ref().ok_or(UNAVAILABLE)?;
         if !settings.AdvancedEffectsEnabled().unwrap_or(false) {
             return Err("Прервано: недоступна прозрачность Windows");
@@ -225,7 +239,16 @@ impl Content<Surface> for Blur {
         if sprite.Size().map_err(|_| UNAVAILABLE)? != size {
             sprite.SetSize(size).map_err(|_| UNAVAILABLE)?;
         }
-        Ok(())
+        self.commit.update(
+            &surface.diagnostics,
+            || {
+                surface
+                    .compositor
+                    .RequestCommitAsync()
+                    .map_err(|e| e.code().0)
+            },
+            |action| commit_finished(action).map_err(|e| e.code().0),
+        )
     }
 }
 

@@ -173,12 +173,47 @@ impl fmt::Display for Area {
     }
 }
 
+enum Commit<A> {
+    Request,
+    Pending(A),
+    Done,
+}
+
+impl<A> Commit<A> {
+    fn new(debug: bool) -> Self {
+        if debug { Self::Request } else { Self::Done }
+    }
+
+    fn update(
+        &mut self,
+        log: &Diagnostics,
+        request: impl FnOnce() -> Result<A, i32>,
+        poll: impl FnOnce(&A) -> Result<bool, i32>,
+    ) -> Outcome {
+        let failed = |code: i32| {
+            log.report(format_args!("RequestCommitAsync: HRESULT=0x{code:08X}"));
+            "Прервано: ошибка отправки изменений композитору"
+        };
+        if matches!(self, Self::Request) {
+            log.report("RequestCommitAsync: запрос отправки изменений композитору");
+            *self = Self::Pending(request().map_err(failed)?);
+        }
+        if let Self::Pending(action) = self
+            && poll(action).map_err(failed)?
+        {
+            *self = Self::Done;
+            log.report("RequestCommitAsync: запрос завершён. Видимость проверяет игрок");
+        }
+        Ok(())
+    }
+}
+
 trait Content<S> {
     fn mount(&mut self, surface: &S, size: Size) -> Outcome;
     fn ready(&mut self, _surface: &S) -> Outcome<bool> {
         Ok(true)
     }
-    fn update(&mut self, size: Size, elapsed: Duration) -> Outcome;
+    fn update(&mut self, surface: &S, size: Size, elapsed: Duration) -> Outcome;
 }
 
 trait Host {
@@ -338,7 +373,7 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
             area = current;
         }
         content
-            .update(area.size, elapsed)
+            .update(&surface, area.size, elapsed)
             .map_err(|_| "Прервано: не удалось обновить содержимое слоя")?;
         host.wait(TICK.min(duration - elapsed));
     }

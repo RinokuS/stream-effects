@@ -328,7 +328,11 @@ fn create_window(instance: HINSTANCE, area: Area) -> Outcome<HWND> {
     // SAFETY: класс зарегистрирован в этом модуле, пользовательских указателей нет.
     unsafe {
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW,
             CLASS,
             None,
             WS_POPUP,

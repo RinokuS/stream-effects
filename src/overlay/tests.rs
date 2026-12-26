@@ -199,21 +199,19 @@ impl Content<Surface> for Still {
         surface.borrow_mut().push((size, 0, 0));
         Ok(())
     }
-    fn update(&mut self, _: Size, _: D) -> Outcome {
+    fn update(&mut self, _: &Surface, _: Size, _: D) -> Outcome {
         Ok(())
     }
 }
 
-#[derive(Default)]
-struct Animation(Surface);
+struct Animation;
 impl Content<Surface> for Animation {
     fn mount(&mut self, surface: &Surface, size: Size) -> Outcome {
-        self.0 = surface.clone();
-        self.update(size, D::ZERO)
+        self.update(surface, size, D::ZERO)
     }
-    fn update(&mut self, size: Size, elapsed: D) -> Outcome {
+    fn update(&mut self, surface: &Surface, size: Size, elapsed: D) -> Outcome {
         let ms = elapsed.as_millis();
-        self.0.borrow_mut().push((size, ms, (ms / 100) % 4));
+        surface.borrow_mut().push((size, ms, (ms / 100) % 4));
         Ok(())
     }
 }
@@ -244,6 +242,98 @@ fn missing_hotkey_message_requires_a_fresh_plain_f8() {
     assert!(!keys.pressed(true, false));
 }
 
+struct DeferredCommit {
+    commit: Commit<D>,
+    log: Diagnostics,
+    result: Result<bool, i32>,
+}
+
+impl DeferredCommit {
+    fn new(host: &Desktop, debug: bool, result: Result<bool, i32>) -> Self {
+        Self {
+            commit: Commit::new(debug),
+            log: Diagnostics {
+                output: host.output().clone(),
+                clock: Instant::now(),
+            },
+            result,
+        }
+    }
+}
+
+impl Content<Surface> for DeferredCommit {
+    fn mount(&mut self, _: &Surface, _: Size) -> Outcome {
+        Ok(())
+    }
+
+    fn update(&mut self, _: &Surface, _: Size, elapsed: D) -> Outcome {
+        self.commit.update(
+            &self.log,
+            || {
+                assert_eq!(elapsed, D::ZERO);
+                Ok(D::from_millis(32))
+            },
+            |ready| {
+                if elapsed < *ready {
+                    Ok(false)
+                } else {
+                    self.result
+                }
+            },
+        )
+    }
+}
+
+#[test]
+fn debug_commit_runs_once_after_show_and_never_delays_removal() {
+    for (debug, stop, result, expected, removed, reports) in [
+        (false, None, Err(-1), Ok(()), 10_000, 0),
+        (true, Some(7), Ok(false), Err(STOP), 7, 1),
+        (true, None, Ok(false), Ok(()), 10_000, 1),
+        (true, None, Ok(true), Ok(()), 10_000, 2),
+    ] {
+        let mut host = Desktop {
+            stop,
+            ..Default::default()
+        };
+        let content = DeferredCommit::new(&host, debug, result);
+        assert_eq!(run(&mut host, content), expected);
+        assert_eq!(host.removed, [removed]);
+        let lines = host.messages();
+        let commits: Vec<_> = lines
+            .iter()
+            .filter(|s| s.contains("RequestCommitAsync"))
+            .collect();
+        assert_eq!(commits.len(), reports);
+        if debug {
+            let start = lines
+                .iter()
+                .position(|s| s.contains("Технический старт"))
+                .unwrap();
+            assert_eq!(commits[0], &lines[start + 1]);
+            assert!(commits[0].contains("запрос отправки"));
+        }
+        if reports == 2 {
+            assert!(commits[1].contains("завершён"));
+        }
+    }
+}
+
+#[test]
+fn failed_commit_reports_hresult_and_interrupts_without_confirmation() {
+    let mut host = Desktop::default();
+    let content = DeferredCommit::new(&host, true, Err(0x80004005u32 as i32));
+    assert!(run(&mut host, content).unwrap_err().starts_with("Прервано"));
+    assert_eq!(host.removed, [32]);
+    let lines = host.messages();
+    assert!(
+        lines
+            .iter()
+            .any(|s| s.contains("RequestCommitAsync") && s.contains("HRESULT=0x80004005"))
+    );
+    assert!(!lines.iter().any(|s| s.contains("завершён")));
+}
+
 struct Loading {
     pending: usize,
     result: Outcome,
@@ -262,7 +352,7 @@ impl Content<Surface> for Loading {
         Ok(false)
     }
 
-    fn update(&mut self, _: Size, _: D) -> Outcome {
+    fn update(&mut self, _: &Surface, _: Size, _: D) -> Outcome {
         Ok(())
     }
 }
@@ -371,7 +461,7 @@ fn interchangeable_animation_receives_elapsed_time_until_removal() {
         steps: vec![1; 10_000].into(),
         ..Default::default()
     };
-    run(&mut host, Animation::default()).unwrap();
+    run(&mut host, Animation).unwrap();
     let frames = host.frames.borrow();
     assert_eq!(frames.first(), Some(&((800, 600), 0, 0)));
     assert!(frames.contains(&((800, 600), 5000, 2)));
@@ -392,7 +482,7 @@ fn follows_physical_client_bounds_on_a_scaled_left_monitor() {
         moved: Some(moved),
         ..Default::default()
     };
-    run(&mut host, Animation::default()).unwrap();
+    run(&mut host, Animation).unwrap();
     assert_eq!(host.shown, [(0, AREA), (500, moved)]);
     assert!(host.frames.borrow().contains(&((1200, 900), 500, 1)));
 }
@@ -479,7 +569,7 @@ impl Content<Surface> for Broken {
             Ok(())
         }
     }
-    fn update(&mut self, _: Size, _: D) -> Outcome {
+    fn update(&mut self, _: &Surface, _: Size, _: D) -> Outcome {
         Err("обновление")
     }
 }
