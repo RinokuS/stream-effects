@@ -20,7 +20,7 @@ struct Desktop {
     ms: u64,
     steps: VecDeque<u64>,
     check_delay: Cell<u64>,
-    stop_before_show: bool,
+    delay_area_at: Option<u64>,
     stop_at_end: bool,
     switch_on_select: bool,
     focus_round_trip: bool,
@@ -154,7 +154,7 @@ impl Host for Desktop {
         Ok(Some((received, selected)))
     }
     fn foreground(&self) -> Option<(Self::Target, Area)> {
-        if self.stop_before_show && !self.frames.borrow().is_empty() {
+        if self.delay_area_at == Some(self.ms) && !self.frames.borrow().is_empty() {
             self.check_delay.set(1);
         }
         let area = if self.ms < 500 {
@@ -242,6 +242,83 @@ fn missing_hotkey_message_requires_a_fresh_plain_f8() {
     assert!(!keys.pressed(false, false));
     assert!(keys.pressed(true, false));
     assert!(!keys.pressed(true, false));
+}
+
+struct Loading {
+    pending: usize,
+    result: Outcome,
+}
+
+impl Content<Surface> for Loading {
+    fn mount(&mut self, surface: &Surface, size: Size) -> Outcome {
+        Still.mount(surface, size)
+    }
+
+    fn ready(&mut self, _: &Surface) -> Outcome<bool> {
+        if self.pending == 0 {
+            return self.result.map(|_| true);
+        }
+        self.pending -= 1;
+        Ok(false)
+    }
+
+    fn update(&mut self, _: Size, _: D) -> Outcome {
+        Ok(())
+    }
+}
+
+#[test]
+fn pending_filter_stays_hidden_and_keeps_the_full_display_time() {
+    let mut host = Desktop::default();
+    run(
+        &mut host,
+        Loading {
+            pending: 2,
+            result: Ok(()),
+        },
+    )
+    .unwrap();
+    assert_eq!(host.shown, [(32, AREA)]);
+    assert_eq!(host.removed, [10_032]);
+}
+
+#[test]
+fn pending_filter_handles_stop_focus_loss_failure_and_timeout_before_showing() {
+    for (stop, change, pending, reason, at) in [
+        (Some(7), None, 1, STOP, 7),
+        (None, Some((8, None)), 1, LOST, 8),
+        (None, None, 1, "ошибка фильтра", 16),
+        (None, None, 125, "Отказ: фильтр не загрузился за 2 с", 2000),
+        (
+            None,
+            None,
+            usize::MAX,
+            "Отказ: фильтр не загрузился за 2 с",
+            2000,
+        ),
+    ] {
+        let mut host = Desktop {
+            stop,
+            change,
+            ..Default::default()
+        };
+        let result = run(
+            &mut host,
+            Loading {
+                pending,
+                result: Err("ошибка фильтра"),
+            },
+        );
+        assert_eq!(result, Err(reason));
+        assert!(host.shown.is_empty() && host.held.is_empty());
+        assert_eq!(host.removed, [at]);
+        assert!(
+            !host
+                .messages()
+                .iter()
+                .any(|line| line.contains("Технический старт"))
+        );
+    }
 }
 
 #[test]
@@ -631,13 +708,30 @@ fn returning_to_the_original_window_between_polls_cannot_resume() {
 #[test]
 fn stop_during_final_target_check_prevents_show() {
     let mut host = Desktop {
-        stop_before_show: true,
+        delay_area_at: Some(0),
         stop: Some(1),
         ..Default::default()
     };
     assert_eq!(run(&mut host, Still), Err(STOP));
     assert!(host.shown.is_empty());
     assert_eq!(host.removed, [1]);
+}
+
+#[test]
+fn stop_during_target_check_beats_pending_filter_timeout() {
+    let mut host = Desktop {
+        delay_area_at: Some(1999),
+        steps: [15].into(),
+        stop: Some(2000),
+        ..Default::default()
+    };
+    let filter = Loading {
+        pending: usize::MAX,
+        result: Ok(()),
+    };
+    assert_eq!(run(&mut host, filter), Err(STOP));
+    assert!(host.shown.is_empty());
+    assert_eq!(host.removed, [2000]);
 }
 
 #[test]

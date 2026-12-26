@@ -60,6 +60,12 @@ struct Diagnostics {
     clock: Instant,
 }
 
+impl Diagnostics {
+    fn report(&self, line: impl fmt::Display) {
+        report(&self.output, self.clock.elapsed(), line);
+    }
+}
+
 fn with_diagnostics(
     mut writer: impl Write + Send + 'static,
     session: impl FnOnce(Diagnostics) -> Outcome,
@@ -82,7 +88,7 @@ fn with_diagnostics(
     };
     let result = session(diagnostics.clone());
     let message = result.err().unwrap_or("Завершено: прошло 10 с");
-    report(&diagnostics.output, diagnostics.clock.elapsed(), message);
+    diagnostics.report(message);
     drop(diagnostics);
     // Если слой мог остаться, последняя страховка — немедленный выход процесса.
     if result != Err(REMOVAL) {
@@ -169,6 +175,9 @@ impl fmt::Display for Area {
 
 trait Content<S> {
     fn mount(&mut self, surface: &S, size: Size) -> Outcome;
+    fn ready(&mut self, _surface: &S) -> Outcome<bool> {
+        Ok(true)
+    }
     fn update(&mut self, size: Size, elapsed: Duration) -> Outcome;
 }
 
@@ -278,12 +287,29 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
     let mut content = content;
     let mut area = current_area(host)?;
     content.mount(&surface, area.size)?;
-    host.report("Фильтр подключён");
-    host.poll()?;
-    if current_area(host)? != area {
-        return Err(LOST);
+    let mut loading_until = None;
+    loop {
+        host.poll()?;
+        if current_area(host)? != area {
+            return Err(LOST);
+        }
+        let now = host.now();
+        if loading_until.is_some_and(|deadline| now >= deadline) {
+            host.check()?;
+            return Err("Отказ: фильтр не загрузился за 2 с");
+        }
+        let ready = content.ready(&surface);
+        host.check()?;
+        if ready? {
+            break;
+        }
+        let deadline = loading_until.get_or_insert_with(|| {
+            host.report("Фильтр загружается (Pending), ожидаем до 2 с");
+            now + Duration::from_secs(2)
+        });
+        host.wait(TICK.min(*deadline - now));
     }
-    host.check()?;
+    host.report("Фильтр подключён");
     host.place(area)?;
     host.poll()?;
     if current_area(host)? != area || !host.visible(area) {

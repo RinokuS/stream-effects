@@ -44,6 +44,7 @@ const WINDOW_ERROR: &str = "Отказ: не удалось подготовит
 
 pub(super) struct Surface {
     window: HWND,
+    pub diagnostics: Diagnostics,
     pub target: DesktopWindowTarget,
     pub compositor: Compositor,
 }
@@ -344,7 +345,7 @@ fn create_window(instance: HINSTANCE, area: Area) -> Outcome<HWND> {
     }
 }
 
-fn surface(window: HWND) -> windows::core::Result<Surface> {
+fn surface(window: HWND, diagnostics: Diagnostics) -> windows::core::Result<Surface> {
     let compositor = Compositor::new()?;
     let interop: ICompositorDesktopInterop = compositor.cast()?;
     // SAFETY: скрытое окно и композитор принадлежат текущему потоку.
@@ -354,6 +355,7 @@ fn surface(window: HWND) -> windows::core::Result<Surface> {
     };
     Ok(Surface {
         window,
+        diagnostics,
         compositor,
         target,
     })
@@ -574,7 +576,7 @@ impl Host for Desktop {
     fn create(&mut self, area: Area) -> Outcome<Surface> {
         let window = create_window(self.instance, area)?;
         self.layer = Some(window);
-        surface(window).map_err(|_| WINDOW_ERROR)
+        surface(window, self.diagnostics.clone()).map_err(|_| WINDOW_ERROR)
     }
 
     fn place(&mut self, area: Area) -> Outcome {

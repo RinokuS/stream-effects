@@ -9,7 +9,13 @@
 и растянутый на доступную поверхность `SpriteVisual`. Кисть
 [CreateHostBackdropBrush](https://learn.microsoft.com/uwp/api/windows.ui.composition.compositor.createhostbackdropbrush)
 служит входом [фильтра GaussianBlur](https://learn.microsoft.com/uwp/api/windows.ui.composition.compositionbackdropbrush).
-Назначить спрайту `CompositionEffectBrush` после проверки загрузки фильтра.
+Подключить `CompositionEffectBrush` к спрайту скрытого окна. До показа
+проверить [состояние загрузки](https://learn.microsoft.com/uwp/api/windows.ui.composition.compositioneffectfactoryloadstatus).
+`Pending` означает незавершённую компиляцию шейдера. Дать ей до 2 с
+с обработкой сообщений. При окончательном отказе запросить
+[ExtendedError](https://learn.microsoft.com/uwp/api/windows.ui.composition.compositioneffectfactory.extendederror).
+Первая диагностика на стенде не сохранила код, поэтому конкретная причина
+отказа на той сборке неизвестна.
 Удерживать объекты до снятия. Проверять доступность эффектов прозрачности
 и ошибки инициализации; при известной недоступности отказать, не менять настройки.
 

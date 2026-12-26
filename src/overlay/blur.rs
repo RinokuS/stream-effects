@@ -5,11 +5,12 @@ use windows::Graphics::Effects::{
 };
 use windows::UI::Color;
 use windows::UI::Composition::{
-    CompositionEffectBrush, CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter,
-    Compositor, SpriteVisual,
+    CompositionEffectBrush, CompositionEffectFactory,
+    CompositionEffectFactoryLoadStatus as LoadStatus, CompositionEffectSourceParameter, Compositor,
+    SpriteVisual,
 };
 use windows::UI::ViewManagement::UISettings;
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, Common::D2D1_BORDER_MODE_HARD, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
 };
@@ -21,6 +22,7 @@ use windows_numerics::Vector2;
 
 const UNAVAILABLE: &str = "Отказ: недоступно системное размытие, проверьте прозрачность Windows";
 const SOURCE: &str = "Backdrop";
+const FILTER_ERROR: &str = "Отказ: не удалось подготовить фильтр GaussianBlur для фона окна";
 
 // Windows Composition запрашивает описание фильтра Direct2D, не сами пиксели.
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
@@ -88,15 +90,40 @@ fn gaussian() -> Result<IGraphicsEffect> {
     .into())
 }
 
-fn blur_brush(compositor: &Compositor) -> Result<CompositionEffectBrush> {
-    let factory = compositor.CreateEffectFactory(&gaussian()?)?;
-    let brush = factory.CreateBrush()?;
-    if factory.LoadStatus()? != CompositionEffectFactoryLoadStatus::Success {
-        return Err(E_FAIL.into());
-    }
-    let backdrop = compositor.CreateHostBackdropBrush()?;
-    brush.SetSourceParameter(&SOURCE.into(), &backdrop)?;
-    Ok(brush)
+fn checked<T>(surface: &Surface, step: &str, result: Result<T>) -> Outcome<T> {
+    result.map_err(|error| {
+        surface.diagnostics.report(format_args!(
+            "GaussianBlur: {step}, HRESULT=0x{:08X}",
+            error.code().0
+        ));
+        FILTER_ERROR
+    })
+}
+
+fn blur_brush(surface: &Surface) -> Outcome<(CompositionEffectFactory, CompositionEffectBrush)> {
+    let compositor = &surface.compositor;
+    let effect = checked(
+        surface,
+        "CompositionEffectSourceParameter.Create",
+        gaussian(),
+    )?;
+    let factory = checked(
+        surface,
+        "CreateEffectFactory",
+        compositor.CreateEffectFactory(&effect),
+    )?;
+    let brush = checked(surface, "CreateBrush", factory.CreateBrush())?;
+    let backdrop = checked(
+        surface,
+        "CreateHostBackdropBrush",
+        compositor.CreateHostBackdropBrush(),
+    )?;
+    checked(
+        surface,
+        "SetSourceParameter",
+        brush.SetSourceParameter(&SOURCE.into(), &backdrop),
+    )?;
+    Ok((factory, brush))
 }
 
 fn add_marker(compositor: &Compositor, sprite: &SpriteVisual) -> Result<()> {
@@ -114,7 +141,7 @@ fn add_marker(compositor: &Compositor, sprite: &SpriteVisual) -> Result<()> {
 
 pub(super) struct Blur {
     debug: bool,
-    mounted: Option<(UISettings, SpriteVisual)>,
+    mounted: Option<(UISettings, SpriteVisual, CompositionEffectFactory)>,
 }
 
 impl Blur {
@@ -144,9 +171,8 @@ impl Content<Surface> for Blur {
             .compositor
             .CreateSpriteVisual()
             .map_err(|_| UNAVAILABLE)?;
-        let brush = blur_brush(&surface.compositor)
-            .map_err(|_| "Отказ: не удалось создать фильтр GaussianBlur для фона окна")?;
-        sprite.SetBrush(&brush).map_err(|_| UNAVAILABLE)?;
+        let (factory, brush) = blur_brush(surface)?;
+        checked(surface, "SetBrush", sprite.SetBrush(&brush))?;
         sprite.SetSize(dimensions(size)).map_err(|_| UNAVAILABLE)?;
         if self.debug {
             add_marker(&surface.compositor, &sprite)
@@ -165,12 +191,33 @@ impl Content<Surface> for Blur {
         if root != sprite || mounted != brush || !sprite.IsVisible().unwrap_or(false) {
             return Err(UNAVAILABLE);
         }
-        self.mounted = Some((settings, sprite));
+        self.mounted = Some((settings, sprite, factory));
         Ok(())
     }
 
+    fn ready(&mut self, surface: &Surface) -> Outcome<bool> {
+        let (settings, _, factory) = self.mounted.as_ref().ok_or(UNAVAILABLE)?;
+        match checked(surface, "LoadStatus", factory.LoadStatus())? {
+            LoadStatus::Success if !settings.AdvancedEffectsEnabled().unwrap_or(false) => {
+                Err(UNAVAILABLE)
+            }
+            LoadStatus::Success => Ok(true),
+            LoadStatus::Pending => Ok(false),
+            status => {
+                let log = &surface.diagnostics;
+                log.report(format_args!("GaussianBlur: LoadStatus={}", status.0));
+                let code = checked(surface, "ExtendedError", factory.ExtendedError())?;
+                log.report(format_args!(
+                    "GaussianBlur: ExtendedError HRESULT=0x{:08X}",
+                    code.0
+                ));
+                Err(FILTER_ERROR)
+            }
+        }
+    }
+
     fn update(&mut self, size: Size, _: std::time::Duration) -> Outcome {
-        let (settings, sprite) = self.mounted.as_ref().ok_or(UNAVAILABLE)?;
+        let (settings, sprite, _) = self.mounted.as_ref().ok_or(UNAVAILABLE)?;
         if !settings.AdvancedEffectsEnabled().unwrap_or(false) {
             return Err("Прервано: недоступна прозрачность Windows");
         }
