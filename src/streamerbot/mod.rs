@@ -1,4 +1,5 @@
 mod config;
+pub(crate) mod donations;
 mod protocol;
 pub mod sandbox;
 use crate::{Error, Inbound, PlatformFact, Profile, Reply, Request, runtime::Network};
@@ -16,7 +17,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
+    tungstenite::{Message, Utf8Bytes, protocol::WebSocketConfig},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -44,13 +45,16 @@ struct Connection<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     async fn receive(&mut self, waiting_pong: bool) -> Result<Option<Value>, Fault> {
+        self.text(waiting_pong)
+            .await?
+            .map(|t| serde_json::from_str(&t).map_err(|_| Fault::Schema))
+            .transpose()
+    }
+
+    async fn text(&mut self, waiting_pong: bool) -> Result<Option<Utf8Bytes>, Fault> {
         loop {
             match self.ws.next().await {
-                Some(Ok(Message::Text(t))) if t.len() <= LIMIT => {
-                    return serde_json::from_str(&t)
-                        .map(Some)
-                        .map_err(|_| Fault::Schema);
-                }
+                Some(Ok(Message::Text(t))) if t.len() <= LIMIT => return Ok(Some(t)),
                 Some(Ok(Message::Ping(_))) => self.ws.flush().await.map_err(|_| Fault::Lost)?,
                 Some(Ok(Message::Pong(data))) if waiting_pong && data.is_empty() => {
                     return Ok(None);
@@ -112,13 +116,12 @@ fn types(v: &Value) -> Vec<&'static str> {
         .collect()
 }
 
-async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
+async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     link: &mut Connection<S>,
-    c: &Config,
+    auth: &Auth,
     password: Option<&str>,
-    emit: &mut impl FnMut(Notice),
-    event: impl FnMut(Value) -> Result<(), Fault>,
-) -> Result<bool, Fault> {
+    version_notice: impl FnOnce(&str),
+) -> Result<(), Fault> {
     let hello = timeout(WAIT, link.receive(false))
         .await
         .map_err(|_| Fault::Lost)??
@@ -135,8 +138,8 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
     if hello["request"] != "Hello" {
         return Err(Fault::Schema);
     }
-    emit(Notice::Version(version.into()));
-    match (&c.auth, hello.get("authentication")) {
+    version_notice(version);
+    match (auth, hello.get("authentication")) {
         (Auth::Required, Some(auth)) => {
             let salt = auth["salt"]
                 .as_str()
@@ -152,6 +155,17 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
         (Auth::Disabled, None) => {}
         _ => return Err(Fault::Access),
     }
+    Ok(())
+}
+
+async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
+    link: &mut Connection<S>,
+    c: &Config,
+    password: Option<&str>,
+    emit: &mut impl FnMut(Notice),
+    event: impl FnMut(Value) -> Result<(), Fault>,
+) -> Result<bool, Fault> {
+    login(link, &c.auth, password, |v| emit(Notice::Version(v.into()))).await?;
     let b = link.query(json!({"request":"GetBroadcaster"})).await?;
     let id = &b["platforms"]["twitch"]["broadcastUserId"];
     if !b["connected"]
@@ -230,16 +244,29 @@ pub async fn observe<S: AsyncRead + AsyncWrite + Unpin>(
     for n in early {
         emit(n);
     }
+    listen(&mut link, |text| {
+        event(
+            serde_json::from_str(text).map_err(|_| Fault::Schema)?,
+            &mut emit,
+        )
+    })
+    .await
+}
+
+async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
+    link: &mut Connection<S>,
+    mut event: impl FnMut(&str) -> Result<(), Fault>,
+) -> Result<(), Fault> {
     loop {
-        match timeout(Duration::from_secs(15), link.receive(false)).await {
-            Ok(frame) => event(frame?.ok_or(Fault::Schema)?, &mut emit)?,
+        match timeout(Duration::from_secs(15), link.text(false)).await {
+            Ok(frame) => event(&frame?.ok_or(Fault::Schema)?)?,
             Err(_) => timeout(WAIT, async {
                 link.ws
                     .send(Message::Ping(Default::default()))
                     .await
                     .map_err(|_| Fault::Lost)?;
-                while let Some(v) = link.receive(true).await? {
-                    event(v, &mut emit)?
+                while let Some(v) = link.text(true).await? {
+                    event(&v)?
                 }
                 Ok::<_, Fault>(())
             })
@@ -327,31 +354,39 @@ async fn process(
     }
 }
 
+async fn connect(port: std::num::NonZeroU16) -> Result<WebSocketStream<TcpStream>, Fault> {
+    timeout(WAIT, async {
+        let tcp = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port.get()))
+            .await
+            .map_err(|_| Fault::Lost)?;
+        let cfg = WebSocketConfig::default()
+            .max_message_size(Some(LIMIT))
+            .max_frame_size(Some(LIMIT));
+        client_async_with_config(format!("ws://127.0.0.1:{port}/"), tcp, Some(cfg))
+            .await
+            .map(|(ws, _)| ws)
+            .map_err(|_| Fault::Lost)
+    })
+    .await
+    .map_err(|_| Fault::Lost)?
+}
+
+fn password() -> Result<String, Error> {
+    std::env::var("STREAMERBOT_WS_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Задайте STREAMERBOT_WS_PASSWORD".into())
+}
+
 pub(crate) async fn probe(c: Config, mut emit: impl FnMut(Notice)) -> Result<(), Error> {
     let password = if c.auth == Auth::Required {
-        Some(
-            std::env::var("STREAMERBOT_WS_PASSWORD")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .ok_or("Задайте STREAMERBOT_WS_PASSWORD")?,
-        )
+        Some(password()?)
     } else {
         None
     };
     let mut delay = 1;
     for epoch in 1.. {
-        let connect = async {
-            let tcp = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, c.port.get()))
-                .await
-                .map_err(|_| Fault::Lost)?;
-            let cfg = WebSocketConfig::default()
-                .max_message_size(Some(LIMIT))
-                .max_frame_size(Some(LIMIT));
-            client_async_with_config(format!("ws://127.0.0.1:{}/", c.port), tcp, Some(cfg))
-                .await
-                .map_err(|_| Fault::Lost)
-        };
-        if let Ok(Ok((ws, _))) = timeout(WAIT, connect).await {
+        if let Ok(ws) = connect(c.port).await {
             let result = observe(ws, &c, password.as_deref(), epoch, |n| {
                 if matches!(n, Notice::Subscribed { .. }) {
                     delay = 1

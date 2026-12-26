@@ -10,6 +10,7 @@ cargo run --locked -- donations test
 cargo run --locked -- donations test
 docker build -t stream-effects:004-local .
 docker run --rm --network none stream-effects:004-local donations test
+docker run --rm --network none stream-effects:004-local donations test
 ```
 
 Сравнить стандартный вывод: одинаковый `TEST` без локальных настроек.
@@ -31,14 +32,16 @@ docker run --rm --network none stream-effects:004-local donations test
 3. В Streamer.bot создать Action только с донатным триггером DonationAlerts
    из Stream.Box. Добавить Execute C# Code, вставить содержимое
    [DonationAlertsProbe.cs](../../integrations/streamerbot/DonationAlertsProbe.cs),
-   скомпилировать и сохранить. Имена ID и признака теста по умолчанию
-   оставить пустыми. Не подставлять вместо них время, имя или ID действия.
+   скомпилировать и сохранить. `PaymentIdKey` и `TestFlagKey` оставить
+   пустыми до подтверждения имён. Не подставлять время, имя или ID действия.
 4. С хоста выполнить `cargo run --locked -- donations probe`. Дождаться
-   подписки. Ручной запуск действия без аргументов проверяет только переходник:
+   подписки `General.Custom`. Ручной запуск действия без аргументов проверяет только переходник:
    ожидать `missing` для суммы и валюты, `unmapped` для остальных. `quit`
    после доставки — код 0 и `NO-GO`. Проверить отказ с неверным паролем.
 5. Проверить тестовый донат через источник без списания, если доступен.
-   Записать, какие поля присутствуют. Уточнять имена двух неизвестных ключей
+   Записать статусы `amount` (`daAmount`), `currency` (`daCurrency`),
+   `payment_id` и `test_flag`. Ноль и `false` означают `present`, пустая
+   строка или `null` — `missing`. Уточнять имена двух неизвестных ключей
    только по подтверждённой схеме версии. Не печатать все аргументы.
 6. После отчёта перезапустить сервер. Дождаться переподключения: `quit`
    до нового отчёта должен дать ненулевой код. Повторить с новым отчётом.

@@ -286,8 +286,7 @@ pub fn test() -> Result<(), Error> {
         .map_err(|_| "TEST ошибка репетиции: проверьте сценарий и временный каталог".into())
 }
 
-pub fn probe() -> Result<(), Error> {
-    let config = Config::load(Path::new(".local/streamerbot/config.json"))?;
+fn probe_input() -> tokio::sync::oneshot::Receiver<()> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         for line in io::stdin().lines() {
@@ -301,6 +300,20 @@ pub fn probe() -> Result<(), Error> {
             }
         }
     });
+    rx
+}
+
+pub fn donation_probe() -> Result<(), Error> {
+    eprintln!("NO-GO: только наблюдение, приём донатов закрыт. Выход: quit");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(streamerbot::donations::probe(probe_input()))
+}
+
+pub fn probe() -> Result<(), Error> {
+    let config = Config::load(Path::new(".local/streamerbot/config.json"))?;
+    let rx = probe_input();
     let mut aliases = HashMap::new();
     let mut subscribed = false;
     eprintln!("{NO_GO}");

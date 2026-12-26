@@ -63,6 +63,10 @@ fn main() -> ExitCode {
         demo()
     } else if args == ["windows", "blur"] {
         stream_effects::overlay::blur()
+    } else if args == ["donations", "test"] {
+        stream_effects::donations::test().map_err(|_| "TEST: ошибка репетиции донатов".into())
+    } else if args == ["donations", "probe"] {
+        stream_effects::runtime::donation_probe()
     } else if args == ["streamerbot", "test"] {
         stream_effects::runtime::test()
     } else if args == ["streamerbot", "probe"] {
@@ -70,7 +74,7 @@ fn main() -> ExitCode {
     } else if args == ["streamerbot", "run"] {
         stream_effects::runtime::run()
     } else {
-        Err("Использование: stream-effects demo | windows blur | streamerbot probe | streamerbot test | streamerbot run".into())
+        Err("Использование: stream-effects demo | windows blur | streamerbot probe | streamerbot test | streamerbot run | donations test | donations probe".into())
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

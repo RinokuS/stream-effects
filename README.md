@@ -150,6 +150,40 @@ tested in the local dispatcher; they are not interactive commands for `test` or 
    requires verified release and a reliable boundary for new purchases. Repeat
    `check` after a stop, queue change or disconnect. Keep admission closed if unsure.
 
+## DonationAlerts via Stream.Box
+
+**Offline rehearsal** — no accounts, configuration or network:
+
+```sh
+cargo run --locked -- donations test
+```
+
+The `TEST` report uses fictional rates: 100 RUB for blur and 200 RUB for
+sensitivity. Two blurs run in sequence while the mouse effect overlaps both.
+The rehearsal checks restoration, duplicates, conflicting details and manual
+review after failure or stop. Each run uses fresh temporary state.
+
+**Observe delivery on the host** — enable the password-protected Streamer.bot
+WebSocket server on `127.0.0.1`. Put only `{"port":8080}` (adjust the port)
+in `.local/donations/config.json` and supply `STREAMERBOT_WS_PASSWORD` through
+the process environment. Follow the [setup and checks](specs/004-donation-integration/quickstart.md)
+to connect Stream.Box. On its DonationAlerts trigger alone, create an action
+with **Execute C# Code** and paste [DonationAlertsProbe.cs](integrations/streamerbot/DonationAlertsProbe.cs).
+
+```sh
+cargo run --locked -- donations probe
+```
+
+Wait for `General.Custom`, then trigger the action. It broadcasts only field
+availability: `present` or `missing` for `daAmount` and `daCurrency`. Payment
+ID and test flag default to `unmapped` because their keys are unconfirmed.
+Type `quit` after a report. A disconnect clears the result; EOF fails.
+Exit code 0 confirms delivery in this session, even with missing fields.
+
+**NO-GO:** The real route is unverified. A report cannot prove payment identity
+or distinguish a test from a real payment. Observation never feeds the rehearsal,
+starts effects or issues refunds. There is no `donations run`.
+
 ## How effects work
 
 The prototype simulates two effects: screen blur (`blur`) and a change in mouse

@@ -1,3 +1,4 @@
+pub mod donations;
 mod engine;
 mod executor;
 mod journal;
