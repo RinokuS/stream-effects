@@ -369,18 +369,19 @@ fn surface(window: HWND, diagnostics: Diagnostics) -> windows::core::Result<Surf
     })
 }
 
-fn place(window: HWND, area: Area) -> Outcome {
+fn place(window: HWND, area: Area, diagnostics: &Diagnostics) -> Outcome {
     // SAFETY: изменяем только своё окно на создавшем его потоке, без активации.
     unsafe {
         SetWindowPos(
             window,
-            Some(HWND_TOPMOST),
+            None,
             area.x,
             area.y,
             area.size.0,
             area.size.1,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
         )
+        .inspect_err(|e| diagnostics.report_hresult("SetWindowPos", e.code().0))
         .map_err(|_| WINDOW_ERROR)?;
     }
     (client(window) == Some(area))
@@ -589,7 +590,7 @@ impl Host for Desktop {
 
     fn place(&mut self, area: Area) -> Outcome {
         let window = self.layer.ok_or(WINDOW_ERROR)?;
-        place(window, area)?;
+        place(window, area, &self.diagnostics)?;
         let screen = screen(window);
         let previous = self.screen.replace(screen);
         self.report_placement(area, screen, previous);
@@ -598,6 +599,46 @@ impl Host for Desktop {
 
     fn visible(&self, area: Area) -> bool {
         self.layer.and_then(client) == Some(area)
+    }
+
+    fn debug(&self) -> bool {
+        self.debug
+    }
+
+    fn above(&mut self, target: &Target) -> Option<bool> {
+        let layer = self.layer?;
+        // SAFETY: HWND заимствованы только для сравнения и запроса следующего окна.
+        unsafe {
+            let mut window = GetTopWindow(None).ok()?;
+            // При изменении порядка GetWindow может вернуть уже пройденное окно.
+            for _ in 0..1024 {
+                if window == layer || window == target.0 {
+                    return Some(window == layer);
+                }
+                window = GetWindow(window, GW_HWNDNEXT).ok()?;
+            }
+        }
+        None
+    }
+
+    fn raise(&mut self) -> bool {
+        let Some(window) = self.layer else {
+            return false;
+        };
+        // SAFETY: меняем только порядок собственного окна на создавшем его потоке.
+        unsafe {
+            SetWindowPos(
+                window,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        }
+        .inspect_err(|e| self.diagnostics.report_hresult("SetWindowPos", e.code().0))
+        .is_ok()
     }
 
     fn remove(&mut self) -> bool {

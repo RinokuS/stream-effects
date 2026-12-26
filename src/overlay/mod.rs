@@ -265,16 +265,79 @@ trait Host {
     fn poll(&mut self) -> Outcome<Option<TimedSelection<Self::Target>>>;
     fn check(&self) -> Outcome;
     fn foreground(&self) -> Option<(Self::Target, Area)>;
+    fn target_area(&self, target: &Self::Target) -> Outcome<Area> {
+        self.foreground()
+            .filter(|(id, _)| id == target)
+            .map(|(_, area)| area)
+            .ok_or(LOST)
+    }
     fn create(&mut self, area: Area) -> Outcome<Self::Surface>;
     fn place(&mut self, area: Area) -> Outcome;
+    fn debug(&self) -> bool;
+    fn above(&mut self, target: &Self::Target) -> Option<bool>;
+    fn raise(&mut self) -> bool;
     fn remove(&mut self) -> bool;
 }
 
 const TICK: Duration = Duration::from_millis(16);
+const ORDER_INTERVAL: Duration = Duration::from_millis(100);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const LOST: &str = "Прервано: окно игры недоступно или потеряло фокус";
 const INVALID: &str = "Отказ: выберите видимое окно игры";
 const HIDDEN: &str = "Прервано: не удалось проверить видимость и границы слоя";
+
+fn ensure_order<H: Host>(
+    host: &mut H,
+    target: &H::Target,
+    area: Area,
+    deadline: Option<Duration>,
+) -> Outcome {
+    let (unknown, failed, hidden) = if deadline.is_none() {
+        (
+            "Отказ: порядок слоя и цели неизвестен",
+            "Отказ: не удалось поднять слой выше цели",
+            "Отказ: не удалось проверить видимость и границы слоя",
+        )
+    } else {
+        (
+            "Прервано: порядок слоя и цели неизвестен",
+            "Прервано: не удалось поднять слой выше цели",
+            HIDDEN,
+        )
+    };
+    let measure = |host: &mut H| {
+        let above = host.above(target);
+        let current = host.target_area(target);
+        let visible = host.visible(area);
+        host.check()?;
+        if (current? != area && deadline.is_none()) || !visible {
+            return Err(hidden);
+        }
+        above.ok_or(unknown)
+    };
+    if measure(host)? {
+        if host.debug() && deadline.is_none() {
+            host.report("Порядок: слой выше цели");
+        }
+        return Ok(());
+    }
+    if host.debug() {
+        host.report("Порядок: слой ниже цели");
+    }
+    host.check()?;
+    if deadline.is_some_and(|end| host.now() >= end) {
+        return Ok(());
+    }
+    let raised = host.raise();
+    host.check()?;
+    if !raised || !measure(host)? {
+        return Err(failed);
+    }
+    if host.debug() {
+        host.report("После коррекции слой выше цели");
+    }
+    Ok(())
+}
 
 fn run<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
     if host.has_layer() {
@@ -317,21 +380,15 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
         }
         host.wait(TICK.min(deadline - now));
     };
-    let current_area = |host: &H| {
-        host.foreground()
-            .filter(|(id, _)| id == &target)
-            .map(|(_, area)| area)
-            .ok_or(LOST)
-    };
     host.report(format_args!("Цель: {initial}"));
     let surface = host.create(initial)?;
     let mut content = content;
-    let mut area = current_area(host)?;
+    let mut area = host.target_area(&target)?;
     content.mount(&surface, area.size)?;
     let mut loading_until = None;
     loop {
         host.poll()?;
-        if current_area(host)? != area {
+        if host.target_area(&target)? != area {
             return Err(LOST);
         }
         let now = host.now();
@@ -353,23 +410,22 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
     host.report("Фильтр подключён");
     host.place(area)?;
     host.poll()?;
-    if current_area(host)? != area || !host.visible(area) {
-        return Err(HIDDEN);
-    }
+    ensure_order(host, &target, area, None)?;
     let started = host.now();
     let duration = Preset::Blur.duration();
+    let deadline = started + duration;
+    let mut next_order = started + ORDER_INTERVAL;
     host.report(format_args!(
         "Технический старт, таймер {} с. Видимость проверяет игрок",
         duration.as_secs()
     ));
     loop {
         host.poll()?;
-        let current = current_area(host)?;
+        let current = host.target_area(&target)?;
         if !host.visible(area) {
             return Err(HIDDEN);
         }
-        let elapsed = host.now() - started;
-        if elapsed >= duration {
+        if host.now() >= deadline {
             return host.check();
         }
         if current != area {
@@ -378,9 +434,21 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
                 .map_err(|_| "Прервано: не удалось переместить слой")?;
             area = current;
         }
+        let now = host.now();
+        if now >= next_order && now < deadline {
+            ensure_order(host, &target, area, Some(deadline))?;
+            next_order = now + ORDER_INTERVAL;
+        }
+        let elapsed = host.now() - started;
+        if elapsed >= duration {
+            return host.check();
+        }
         content
             .update(&surface, area.size, elapsed)
             .map_err(|_| "Прервано: не удалось обновить содержимое слоя")?;
-        host.wait(TICK.min(duration - elapsed));
+        let remaining = deadline.min(next_order).saturating_sub(host.now());
+        if !remaining.is_zero() {
+            host.wait(TICK.min(remaining));
+        }
     }
 }

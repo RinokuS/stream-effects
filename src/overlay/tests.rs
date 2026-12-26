@@ -37,6 +37,11 @@ struct Desktop {
     layer: bool,
     fail_create: bool,
     fail_place: Option<u64>,
+    debug: bool,
+    orders: VecDeque<(Option<bool>, u64)>,
+    measured: Vec<u64>,
+    raised: Vec<u64>,
+    fail_raise: bool,
     hidden: Option<u64>,
     fail_remove: bool,
     shown: Vec<(u64, Area)>,
@@ -183,6 +188,21 @@ impl Host for Desktop {
         self.shown.push((self.ms, area));
         self.ms += self.show_delay;
         Ok(())
+    }
+    fn debug(&self) -> bool {
+        self.debug
+    }
+    fn above(&mut self, target: &Self::Target) -> Option<bool> {
+        assert_eq!(*target, (1, 2));
+        assert!(!self.shown.is_empty());
+        self.measured.push(self.ms);
+        let (above, delay) = self.orders.pop_front().unwrap_or((Some(true), 0));
+        self.ms += delay;
+        above
+    }
+    fn raise(&mut self) -> bool {
+        self.raised.push(self.ms);
+        !self.fail_raise
     }
     fn remove(&mut self) -> bool {
         assert_eq!(self.held, [Key::Stop, Key::Select]);
@@ -841,10 +861,11 @@ fn stop_during_visibility_check_beats_elapsed_deadline() {
     let mut host = Desktop {
         stop_at_end: true,
         stop: Some(10_000),
-        steps: [15].into(),
+        steps: vec![1; 9999].into(),
         ..Default::default()
     };
     assert_eq!(run(&mut host, Still), Err(STOP));
+    assert_eq!(host.ms, 9999);
     assert_eq!(host.removed, [10_000]);
 }
 
@@ -873,6 +894,141 @@ fn irregular_wakes_never_wait_past_the_selection_or_display_deadline() {
         ..Default::default()
     };
     run(&mut host, Still).unwrap();
+    assert_eq!(host.removed, [10_000]);
+}
+
+#[test]
+fn correct_order_is_checked_every_100_ms_without_raising_or_repeated_logs() {
+    for debug in [false, true] {
+        let mut host = Desktop {
+            debug,
+            show_delay: 12,
+            ..Default::default()
+        };
+        run(&mut host, Still).unwrap();
+        assert_eq!(host.measured, (12..10_012).step_by(100).collect::<Vec<_>>());
+        assert!(host.raised.is_empty());
+        assert_eq!(host.removed, [10_012]);
+        let lines = host.messages();
+        let reports = lines.iter().filter(|s| s.contains("выше цели")).count();
+        assert_eq!(reports, usize::from(debug));
+    }
+}
+
+#[test]
+fn order_is_restored_before_start_and_again_while_stationary_without_extending_time() {
+    let mut host = Desktop {
+        debug: true,
+        orders: [
+            (Some(false), 0),
+            (Some(true), 7),
+            (Some(false), 0),
+            (Some(true), 9),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    run(&mut host, Still).unwrap();
+    assert_eq!(host.shown, [(0, AREA)]);
+    assert_eq!(host.raised, [0, 107]);
+    assert_eq!(host.measured[..4], [0, 0, 107, 107]);
+    assert_eq!(host.removed, [10_007]);
+    let lines = host.messages();
+    let start = lines
+        .iter()
+        .position(|s| s.contains("Технический старт"))
+        .unwrap();
+    for phase in [&lines[..start], &lines[start..]] {
+        assert_eq!(phase.iter().filter(|s| s.contains("ниже цели")).count(), 1);
+        assert_eq!(phase.iter().filter(|s| s.contains("выше цели")).count(), 1);
+    }
+}
+
+#[test]
+fn uncertain_or_failed_order_refuses_then_interrupts_and_always_cleans_up_once() {
+    for (running, prefix, at) in [(false, "Отказ", 0), (true, "Прервано", 100)] {
+        for (first, second, fail_raise, raises, reason) in [
+            (None, None, false, 0, "неизвестен"),
+            (Some(false), None, true, 1, "поднять"),
+            (Some(false), None, false, 1, "неизвестен"),
+            (Some(false), Some(false), false, 1, "поднять"),
+        ] {
+            let mut host = Desktop {
+                orders: [(first, 0), (second, 0)].into(),
+                fail_raise,
+                ..Default::default()
+            };
+            if running {
+                host.orders.push_front((Some(true), 0));
+            }
+            let error = run(&mut host, Still).unwrap_err();
+            assert!(
+                error.starts_with(prefix) && error.contains(reason),
+                "{error}"
+            );
+            assert_eq!(host.raised.len(), raises);
+            assert_eq!(host.removed, [at]);
+            assert!(!host.layer && host.held.is_empty());
+            assert_eq!(
+                host.messages()
+                    .iter()
+                    .any(|s| s.contains("Технический старт")),
+                running
+            );
+        }
+    }
+}
+
+#[test]
+fn stop_or_replacement_during_measurement_prevents_correction() {
+    for (stop, change, reason) in [
+        (Some(101), None, STOP),
+        (None, Some((101, Some((1, 9)))), LOST),
+    ] {
+        let mut host = Desktop {
+            orders: [(Some(true), 0), (Some(false), 1)].into(),
+            stop,
+            change,
+            ..Default::default()
+        };
+        assert_eq!(run(&mut host, Still), Err(reason));
+        assert_eq!(host.measured, [0, 100]);
+        assert!(host.raised.is_empty());
+        assert_eq!(host.removed, [101]);
+    }
+}
+
+#[test]
+fn failed_initial_recheck_never_announces_start_and_stop_beats_failure() {
+    for (stop, expected) in [(None, "Отказ"), (Some(1), STOP)] {
+        let mut host = Desktop {
+            orders: [(Some(false), 0), (Some(true), 1)].into(),
+            hidden: Some(1),
+            stop,
+            ..Default::default()
+        };
+        assert!(run(&mut host, Still).unwrap_err().starts_with(expected));
+        assert_eq!(host.raised, [0]);
+        assert_eq!(host.removed, [1]);
+        assert!(
+            !host
+                .messages()
+                .iter()
+                .any(|s| s.contains("Технический старт"))
+        );
+    }
+}
+
+#[test]
+fn elapsed_deadline_during_measurement_prevents_correction_and_another_wait() {
+    let mut host = Desktop {
+        orders: vec![(Some(true), 0); 99].into(),
+        ..Default::default()
+    };
+    host.orders.push_back((Some(false), 100));
+    run(&mut host, Still).unwrap();
+    assert_eq!(host.measured.last(), Some(&9900));
+    assert!(host.raised.is_empty());
     assert_eq!(host.removed, [10_000]);
 }
 
