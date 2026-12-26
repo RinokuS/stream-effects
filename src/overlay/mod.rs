@@ -31,6 +31,7 @@ const REMOVAL: &str = "Ошибка снятия слоя. Процесс зав
 type Outcome<T = ()> = Result<T, &'static str>;
 type Size = (i32, i32);
 type Screen = Option<(Area, bool, u32)>;
+type TimedSelection<T> = (Duration, (T, Area));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Key {
@@ -162,7 +163,7 @@ trait Host {
     fn visible(&self, area: Area) -> bool;
     fn now(&self) -> Duration;
     fn wait(&mut self, timeout: Duration);
-    fn poll(&mut self) -> Outcome<Option<(Self::Target, Area)>>;
+    fn poll(&mut self) -> Outcome<Option<TimedSelection<Self::Target>>>;
     fn check(&self) -> Outcome;
     fn foreground(&self) -> Option<(Self::Target, Area)>;
     fn create(&mut self, area: Area) -> Outcome<Self::Surface>;
@@ -203,14 +204,16 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
     host.report("За 30 с выберите активное окно игры: F8. Стоп: F9. Обе клавиши без модификаторов");
     let deadline = host.now() + TIMEOUT;
     let (target, initial) = loop {
-        let selected = host.poll()?;
+        if let Some((received, selected)) = host.poll()?
+            && received < deadline
+        {
+            host.check()?;
+            break selected;
+        }
         let now = host.now();
         if now >= deadline {
             host.check()?;
             return Err("Отказ: за 30 с не получено F8. Попробуйте в окне без рамки");
-        }
-        if let Some(selected) = selected {
-            break selected;
         }
         host.wait(TICK.min(deadline - now));
     };

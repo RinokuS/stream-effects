@@ -1,6 +1,6 @@
 use super::{
-    Area, Content, Focus, Host, INVALID, Key, LOST, Outcome, STOP, Screen, Selection, UNSUPPORTED,
-    executable_name, run,
+    Area, Content, Focus, Host, INVALID, Key, LOST, Outcome, STOP, Screen, Selection,
+    TimedSelection, UNSUPPORTED, executable_name, run,
 };
 use std::cell::Cell;
 use std::io::Write;
@@ -460,12 +460,13 @@ impl Desktop {
         }
     }
 
-    fn select_foreground(&self, source: &str) -> Outcome<(Target, Area)> {
+    fn select_foreground(&self, source: &str) -> Outcome<TimedSelection<Target>> {
+        let received = self.now();
         let target = snapshot();
         FOCUS.set(Focus::Watching(target.0));
         self.report_selection(source, self.debug, || application(target.1));
         self.check()?;
-        candidate(target).ok_or(INVALID)
+        Ok((received, candidate(target).ok_or(INVALID)?))
     }
 
     fn binding(&self, key: Key) -> (Option<HWND>, VIRTUAL_KEY) {
@@ -524,7 +525,7 @@ impl Host for Desktop {
         Ok(())
     }
 
-    fn poll(&mut self) -> Outcome<Option<(Target, Area)>> {
+    fn poll(&mut self) -> Outcome<Option<TimedSelection<Target>>> {
         self.check()?;
         let mut msg = MSG::default();
         let mut selected = None;

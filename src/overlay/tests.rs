@@ -24,6 +24,7 @@ struct Desktop {
     focus_round_trip: bool,
     focus: Focus<u32>,
     select: u64,
+    lookup_delay: u64,
     preparation: u64,
     show_delay: u64,
     moved: Option<Area>,
@@ -112,24 +113,28 @@ impl Host for Desktop {
         }
         Ok(())
     }
-    fn poll(&mut self) -> Outcome<Option<(Self::Target, Area)>> {
+    fn poll(&mut self) -> Outcome<Option<TimedSelection<Self::Target>>> {
         self.check()?;
         if self.ms < self.select {
             return Ok(None);
         }
+        let received = self.now();
         if self.focus != Focus::Waiting {
-            return Ok(Some(((1, 2), AREA)));
+            return Ok(Some((received, ((1, 2), AREA))));
         }
-        self.report_selection("сообщение", false, || {
-            panic!("обычная проба не запрашивает имя")
+        self.report_selection("сообщение", self.lookup_delay != 0, || {
+            assert_ne!(self.lookup_delay, 0, "обычная проба не запрашивает имя");
+            self.check_delay.set(self.lookup_delay);
+            None
         });
+        self.ms += self.check_delay.take();
         let selected = self.foreground().ok_or(INVALID)?;
         let ((window, _), _) = selected;
         self.focus = Focus::Watching(window);
         if self.switch_on_select {
             self.change = Some((0, Some((9, 2))));
         }
-        Ok(Some(selected))
+        Ok(Some((received, selected)))
     }
     fn foreground(&self) -> Option<(Self::Target, Area)> {
         if self.stop_before_show && !self.frames.borrow().is_empty() {
@@ -220,6 +225,38 @@ fn missing_hotkey_message_requires_a_fresh_plain_f8() {
     assert!(!keys.pressed(false, false));
     assert!(keys.pressed(true, false));
     assert!(!keys.pressed(true, false));
+}
+
+#[test]
+fn selection_deadline_uses_f8_receipt_before_debug_lookup() {
+    let mut host = Desktop {
+        select: 29_999,
+        lookup_delay: 2,
+        ..Default::default()
+    };
+    run(&mut host, Still).unwrap();
+    assert_eq!(host.shown, [(30_001, AREA)]);
+    assert_eq!(host.removed, [40_001]);
+
+    let mut late = Desktop {
+        select: 30_000,
+        lookup_delay: 2,
+        ..Default::default()
+    };
+    assert!(run(&mut late, Still).unwrap_err().starts_with("Отказ"));
+    assert!(late.shown.is_empty() && late.removed.is_empty());
+}
+
+#[test]
+fn stop_during_debug_lookup_beats_timely_f8() {
+    let mut host = Desktop {
+        select: 29_999,
+        lookup_delay: 2,
+        stop: Some(30_000),
+        ..Default::default()
+    };
+    assert_eq!(run(&mut host, Still), Err(STOP));
+    assert!(host.shown.is_empty() && host.removed.is_empty());
 }
 
 #[test]
