@@ -1,21 +1,31 @@
-use super::{Area, Content, Host, Key, Outcome, STOP, UNSUPPORTED, run};
+use super::{Area, Content, Focus, Host, INVALID, Key, LOST, Outcome, STOP, UNSUPPORTED, run};
+use std::cell::Cell;
 use std::io::Write;
 use std::mem::size_of;
 use std::time::Duration;
+use windows::System::DispatcherQueueController;
 use windows::UI::Composition::{Compositor, Desktop::DesktopWindowTarget};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::{
-    Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{Dwm::*, Gdi::ClientToScreen},
     System::{
         Console::GetConsoleWindow,
-        LibraryLoader::GetModuleHandleW,
+        LibraryLoader::{
+            GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        },
         SystemInformation::OSVERSIONINFOEXW,
         WinRT::{Composition::ICompositorDesktopInterop, *},
     },
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{HRESULT, Interface, Owned, PCWSTR, Type, s, w};
+use windows_future::AsyncStatus;
 
 const CLASS: PCWSTR = w!("StreamEffectsOverlay");
 const WINDOW_ERROR: &str = "Отказ: не удалось подготовить или разместить слой";
@@ -59,18 +69,33 @@ pub(super) fn probe(content: impl Content<Surface>) -> Outcome {
     if !supported() {
         return Err(UNSUPPORTED);
     }
+    // Эти две точки входа отсутствуют в ранних Windows 10, где должны работать demo и репетиция.
+    type SetDpi = unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
+    // SAFETY: user32 уже импортирован процессом. Имя и ABI соответствуют winuser.h.
+    let set_dpi: SetDpi = unsafe {
+        let user = GetModuleHandleW(w!("user32.dll")).map_err(|_| UNSUPPORTED)?;
+        std::mem::transmute(
+            GetProcAddress(user, s!("SetThreadDpiAwarenessContext")).ok_or(UNSUPPORTED)?,
+        )
+    };
+    // SAFETY: фиксированное имя из System32, владеем ссылкой до завершения WinRT.
+    let core = unsafe {
+        Owned::new(
+            LoadLibraryExW(w!("CoreMessaging.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .map_err(|_| UNSUPPORTED)?,
+        )
+    };
     // SAFETY: один оконный поток STA, все объекты WinRT освобождаются до RoUninitialize.
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.map_err(|_| WINDOW_ERROR)?;
     // SAFETY: меняем контекст только текущего потока до создания окон.
-    let previous =
-        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let previous = unsafe { set_dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // DPI_AWARENESS_CONTEXT_UNAWARE (-1) допустим, ошибку обозначает только NULL.
     let result = if previous.0.is_null() {
         Err("Отказ: недоступны физические координаты окна")
     } else {
-        let result = session(content);
+        let result = session(&core, content);
         // SAFETY: возвращаем полученный на этом потоке контекст после снятия окон.
-        unsafe { SetThreadDpiAwarenessContext(previous) };
+        unsafe { set_dpi(previous) };
         result
     };
     // SAFETY: парный вызов после успешного RoInitialize на том же потоке.
@@ -78,16 +103,78 @@ pub(super) fn probe(content: impl Content<Surface>) -> Outcome {
     result
 }
 
-fn session(content: impl Content<Surface>) -> Outcome {
-    // SAFETY: текущий поток уже инициализирован как STA; контроллер живёт дольше поверхности.
-    let _queue = unsafe {
-        CreateDispatcherQueueController(DispatcherQueueOptions {
-            dwSize: size_of::<DispatcherQueueOptions>() as u32,
-            threadType: DQTYPE_THREAD_CURRENT,
-            apartmentType: DQTAT_COM_NONE,
-        })
+fn session(core: &Owned<HMODULE>, content: impl Content<Surface>) -> Outcome {
+    type CreateQueue =
+        unsafe extern "system" fn(DispatcherQueueOptions, *mut *mut std::ffi::c_void) -> HRESULT;
+    let options = DispatcherQueueOptions {
+        dwSize: size_of::<DispatcherQueueOptions>() as u32,
+        threadType: DQTYPE_THREAD_CURRENT,
+        apartmentType: DQTAT_COM_NONE,
+    };
+    // SAFETY: ABI из dispatcherqueue.h, буфер указателя жив до возврата; успешный вызов передаёт ссылку WinRT.
+    let queue: DispatcherQueueController = unsafe {
+        let create: CreateQueue = std::mem::transmute(
+            GetProcAddress(**core, s!("CreateDispatcherQueueController")).ok_or(UNSUPPORTED)?,
+        );
+        let mut raw = std::ptr::null_mut();
+        create(options, &mut raw)
+            .and_then(|| Type::from_abi(raw))
+            .map_err(|_| WINDOW_ERROR)?
+    };
+    let result = trial(content);
+    let closed = shutdown(&queue).map_err(|_| "Ошибка завершения очереди Windows");
+    result.and(closed)
+}
+
+fn shutdown(queue: &DispatcherQueueController) -> windows::core::Result<()> {
+    let action = queue.ShutdownQueueAsync()?;
+    let mut msg = MSG::default();
+    while action.Status()? == AsyncStatus::Started {
+        // SAFETY: обслуживаем очередь создавшего её потока до завершения операции WinRT.
+        unsafe {
+            if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            } else {
+                MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
     }
-    .map_err(|_| WINDOW_ERROR)?;
+    action.GetResults()
+}
+
+thread_local! {
+    static FOCUS: Cell<Focus<HWND>> = const { Cell::new(Focus::Waiting) };
+}
+
+unsafe extern "system" fn focus_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    window: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    FOCUS.set(FOCUS.get().changed(window));
+}
+
+fn trial(content: impl Content<Surface>) -> Outcome {
+    FOCUS.set(Focus::Waiting);
+    // SAFETY: OUTOFCONTEXT доставляет события в наш поток; Owned снимает подписку там же.
+    let hook = unsafe {
+        Owned::new(SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(focus_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        ))
+    };
+    if hook.is_invalid() {
+        return Err("Отказ: недоступно наблюдение за фокусом игры");
+    }
     let mut desktop = Desktop::new()?;
     let result = run(&mut desktop, content);
     // SAFETY: служебное окно создано на этом потоке, регистрация сочетаний завершена.
@@ -131,12 +218,11 @@ fn client(window: HWND) -> Option<Area> {
 #[derive(PartialEq, Eq)]
 struct Target(HWND, u32, u32);
 
-fn foreground() -> Option<(Target, Area)> {
+fn candidate(window: HWND) -> Option<(Target, Area)> {
     let mut pid = 0;
     let mut class = [0; 256];
     // SAFETY: системные HWND заимствованы только для запросов; PID и класс пишутся в локальные буферы.
     unsafe {
-        let window = GetForegroundWindow();
         if window.is_invalid()
             || window == GetDesktopWindow()
             || window == GetShellWindow()
@@ -316,15 +402,29 @@ impl Host for Desktop {
         }
     }
 
-    fn poll(&mut self) -> Outcome<bool> {
+    fn check(&self) -> Outcome {
         let mut msg = MSG::default();
-        let mut select = false;
-        // SAFETY: читаем свою очередь в локальный MSG, передаём полученные сообщения без изменения.
+        // SAFETY: отдельное служебное окно позволяет забрать стоп даже из-за потока повторов F8.
         unsafe {
-            // Отдельное окно позволяет забрать стоп даже из-за потока повторов F8.
             if PeekMessageW(&mut msg, Some(self.stop), WM_HOTKEY, WM_HOTKEY, PM_REMOVE).as_bool() {
                 return Err(STOP);
             }
+            if !IsWindow(Some(self.stop)).as_bool() {
+                return Err("Прервано: недоступен аварийный стоп");
+            }
+        }
+        if FOCUS.get() == Focus::Lost {
+            return Err(LOST);
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Outcome<Option<(Target, Area)>> {
+        self.check()?;
+        let mut msg = MSG::default();
+        let mut selected = None;
+        // SAFETY: читаем свою очередь в локальный MSG, передаём полученные сообщения без изменения.
+        unsafe {
             for _ in 0..32 {
                 if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     break;
@@ -332,17 +432,21 @@ impl Host for Desktop {
                 match msg.message {
                     WM_QUIT => return Err(STOP),
                     WM_HOTKEY if msg.hwnd == self.stop => return Err(STOP),
-                    WM_HOTKEY if msg.wParam.0 == usize::from(VK_F8.0) => select = true,
+                    WM_HOTKEY if msg.wParam.0 == usize::from(VK_F8.0) => {
+                        if FOCUS.get() == Focus::Waiting {
+                            let window = GetForegroundWindow();
+                            FOCUS.set(Focus::Watching(window));
+                            selected = Some(candidate(window).ok_or(INVALID)?);
+                        }
+                    }
                     _ => {
                         DispatchMessageW(&msg);
                     }
                 }
             }
-            if !IsWindow(Some(self.stop)).as_bool() {
-                return Err("Прервано: недоступен аварийный стоп");
-            }
         }
-        Ok(select)
+        self.check()?;
+        Ok(selected)
     }
 
     fn now(&self) -> Duration {
@@ -362,7 +466,8 @@ impl Host for Desktop {
     }
 
     fn foreground(&self) -> Option<(Target, Area)> {
-        foreground()
+        // SAFETY: заимствованный HWND используется только для запросов.
+        candidate(unsafe { GetForegroundWindow() })
     }
 
     fn has_layer(&self) -> bool {

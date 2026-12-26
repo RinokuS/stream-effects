@@ -1,5 +1,6 @@
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration as D;
 
@@ -14,6 +15,14 @@ type Surface = Rc<RefCell<Vec<(Size, u128, u128)>>>;
 struct Desktop {
     messages: Vec<(u64, &'static str)>,
     ms: u64,
+    steps: VecDeque<u64>,
+    output: Option<std::sync::mpsc::SyncSender<&'static str>>,
+    check_delay: Cell<u64>,
+    stop_before_show: bool,
+    stop_at_end: bool,
+    switch_on_select: bool,
+    focus_round_trip: bool,
+    focus: Focus<u32>,
     select: u64,
     preparation: u64,
     show_delay: u64,
@@ -24,6 +33,7 @@ struct Desktop {
     held: Vec<Key>,
     layer: bool,
     fail_create: bool,
+    fail_place: Option<u64>,
     hidden: Option<u64>,
     fail_remove: bool,
     shown: Vec<(u64, Area)>,
@@ -35,6 +45,12 @@ impl Host for Desktop {
     type Target = (u32, u32);
     type Surface = Surface;
     fn report(&mut self, line: &'static str) -> Outcome {
+        if let Some(output) = &self.output {
+            if !self.messages.is_empty() {
+                assert!(!self.layer && self.held.is_empty());
+            }
+            output.try_send(line).map_err(|_| "недоступен вывод")?;
+        }
         self.messages.push((self.ms, line));
         Ok(())
     }
@@ -53,21 +69,70 @@ impl Host for Desktop {
         self.layer
     }
     fn visible(&self, area: Area) -> bool {
+        if self.stop_at_end && self.ms == 9999 {
+            self.check_delay.set(1);
+        }
         self.hidden != Some(self.ms) && self.shown.last().is_some_and(|(_, shown)| *shown == area)
     }
     fn now(&self) -> D {
-        D::from_millis(self.ms)
+        D::from_millis(self.ms + self.check_delay.get())
     }
-    fn wait(&mut self, _: D) {
-        self.ms += 1;
+    fn wait(&mut self, timeout: D) {
+        assert!(timeout > D::ZERO && timeout <= D::from_millis(16));
+        let timeout = timeout.as_millis() as u64;
+        if let Some(step) = self.steps.pop_front() {
+            self.ms += step.min(timeout);
+        } else {
+            let events = [
+                Some(self.select),
+                self.stop,
+                self.change.map(|(at, _)| at),
+                self.moved.map(|_| 500),
+            ];
+            self.ms = events
+                .into_iter()
+                .flatten()
+                .filter(|&at| at > self.ms)
+                .min()
+                .unwrap_or(u64::MAX)
+                .min(self.ms + timeout);
+        }
+        if self.focus_round_trip {
+            self.focus = self.focus.changed(9).changed(1);
+        }
     }
-    fn poll(&mut self) -> Outcome<bool> {
-        if self.stop == Some(self.ms) {
+    fn check(&self) -> Outcome {
+        if self
+            .stop
+            .is_some_and(|stop| self.now() >= D::from_millis(stop))
+        {
             return Err(STOP);
         }
-        Ok(self.ms >= self.select)
+        if self.focus == Focus::Lost {
+            return Err(LOST);
+        }
+        Ok(())
+    }
+    fn poll(&mut self) -> Outcome<Option<(Self::Target, Area)>> {
+        self.check()?;
+        if self.ms < self.select {
+            return Ok(None);
+        }
+        if self.focus != Focus::Waiting {
+            return Ok(Some(((1, 2), AREA)));
+        }
+        let selected = self.foreground().ok_or(INVALID)?;
+        let ((window, _), _) = selected;
+        self.focus = Focus::Watching(window);
+        if self.switch_on_select {
+            self.change = Some((0, Some((9, 2))));
+        }
+        Ok(Some(selected))
     }
     fn foreground(&self) -> Option<(Self::Target, Area)> {
+        if self.stop_before_show && !self.frames.borrow().is_empty() {
+            self.check_delay.set(1);
+        }
         let area = if self.ms < 500 {
             AREA
         } else {
@@ -88,13 +153,16 @@ impl Host for Desktop {
         Ok(self.frames.clone())
     }
     fn place(&mut self, area: Area) -> Outcome {
+        if self.fail_place == Some(self.ms) {
+            return Err("Отказ: размещение");
+        }
         self.shown.push((self.ms, area));
         self.ms += self.show_delay;
         Ok(())
     }
     fn remove(&mut self) -> bool {
         assert_eq!(self.held, [Key::Stop, Key::Select]);
-        self.removed.push(self.ms);
+        self.removed.push(self.ms + self.check_delay.get());
         assert_eq!(Rc::strong_count(&self.frames), 1);
         self.layer = self.fail_remove;
         !self.layer
@@ -155,6 +223,7 @@ fn selection_at_timeout_is_too_late() {
 fn interchangeable_animation_receives_elapsed_time_until_removal() {
     let mut host = Desktop {
         preparation: 400,
+        steps: vec![1; 10_000].into(),
         ..Default::default()
     };
     run(&mut host, Animation::default()).unwrap();
@@ -323,13 +392,13 @@ fn operator_can_distinguish_waiting_technical_start_completion_and_interruption(
         ..Default::default()
     };
     run(&mut host, Still).unwrap();
-    let [(0, hint), (8, start), (10_008, end)] = host.messages[..] else {
+    let [(0, hint), (10_008, start), (10_008, end)] = host.messages[..] else {
         panic!("{:?}", host.messages);
     };
     for text in ["Ctrl+Alt+F8", "Ctrl+Alt+F9", "30"] {
         assert!(hint.contains(text));
     }
-    assert!(start.contains("Технический старт") && start.contains("игрок"));
+    assert!(start.contains("Технический старт состоялся") && start.contains("игрок"));
     assert!(end.contains("Завершено") && end.contains("снят"));
 
     let mut host = Desktop {
@@ -344,4 +413,129 @@ fn operator_can_distinguish_waiting_technical_start_completion_and_interruption(
     };
     assert!(run(&mut host, Still).unwrap_err().starts_with("Отказ"));
     assert_eq!(host.messages.len(), 1);
+}
+
+#[test]
+fn stalled_reader_cannot_hold_the_layer_or_hotkeys() {
+    for stop in [None, Some(13)] {
+        let (output, reader) = std::sync::mpsc::sync_channel(1);
+        let mut host = Desktop {
+            output: Some(output),
+            stop,
+            ..Default::default()
+        };
+        let error = run(&mut host, Still).unwrap_err();
+        assert!(reader.try_recv().unwrap().contains("Ctrl+Alt+F8"));
+        assert_eq!(
+            error,
+            if stop.is_some() {
+                STOP
+            } else {
+                "недоступен вывод"
+            }
+        );
+        assert_eq!(host.removed, [stop.unwrap_or(10_000)]);
+    }
+}
+
+#[test]
+fn first_f8_binds_before_the_next_message_can_change_focus() {
+    let mut host = Desktop {
+        switch_on_select: true,
+        ..Default::default()
+    };
+    assert_eq!(run(&mut host, Still), Err(LOST));
+    assert!(host.shown.is_empty());
+}
+
+#[test]
+fn returning_to_the_original_window_between_polls_cannot_resume() {
+    let mut host = Desktop {
+        focus_round_trip: true,
+        steps: [13].into(),
+        ..Default::default()
+    };
+    assert_eq!(run(&mut host, Still), Err(LOST));
+    assert_eq!(host.removed, [13]);
+}
+
+#[test]
+fn stop_during_final_target_check_prevents_show() {
+    let mut host = Desktop {
+        stop_before_show: true,
+        stop: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(run(&mut host, Still), Err(STOP));
+    assert!(host.shown.is_empty());
+    assert_eq!(host.removed, [1]);
+}
+
+#[test]
+fn stop_during_visibility_check_beats_elapsed_deadline() {
+    let mut host = Desktop {
+        stop_at_end: true,
+        stop: Some(10_000),
+        steps: [15].into(),
+        ..Default::default()
+    };
+    assert_eq!(run(&mut host, Still), Err(STOP));
+    assert_eq!(host.removed, [10_000]);
+}
+
+#[test]
+fn irregular_wakes_deliver_pending_stop_on_first_poll() {
+    let mut host = Desktop {
+        steps: [3, 16, 5].into(),
+        stop: Some(7),
+        ..Default::default()
+    };
+    assert_eq!(run(&mut host, Still), Err(STOP));
+    assert_eq!(host.removed, [19]);
+}
+
+#[test]
+fn irregular_wakes_never_wait_past_the_selection_or_display_deadline() {
+    let mut host = Desktop {
+        select: 40_000,
+        steps: [3, 7, 11].into(),
+        ..Default::default()
+    };
+    assert!(run(&mut host, Still).is_err());
+    assert_eq!(host.ms, 30_000);
+    let mut host = Desktop {
+        steps: [10, 4, 9].into(),
+        ..Default::default()
+    };
+    run(&mut host, Still).unwrap();
+    assert_eq!(host.removed, [10_000]);
+}
+
+#[test]
+fn first_place_failure_is_a_refusal_but_later_errors_interrupt() {
+    let mut host = Desktop {
+        fail_place: Some(0),
+        ..Default::default()
+    };
+    assert!(run(&mut host, Still).unwrap_err().starts_with("Отказ"));
+    assert_eq!(host.removed, [0]);
+    assert!(host.shown.is_empty() && host.held.is_empty());
+    let mut host = Desktop {
+        fail_place: Some(500),
+        moved: Some(Area { x: 20, ..AREA }),
+        ..Default::default()
+    };
+    assert!(run(&mut host, Still).unwrap_err().starts_with("Прервано"));
+    assert_eq!(host.removed, [500]);
+}
+
+#[test]
+fn content_failure_after_technical_start_interrupts() {
+    let mut host = Desktop::default();
+    assert!(
+        run(&mut host, Broken { mount: false })
+            .unwrap_err()
+            .starts_with("Прервано")
+    );
+    assert_eq!(host.removed, [0]);
 }

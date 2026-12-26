@@ -30,6 +30,23 @@ enum Key {
 
 const STOP: &str = "Прервано: стоп оператора";
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Focus<W> {
+    #[default]
+    Waiting,
+    Watching(W),
+    Lost,
+}
+
+impl<W: Eq> Focus<W> {
+    fn changed(self, window: W) -> Self {
+        match self {
+            Self::Watching(original) if original != window => Self::Lost,
+            other => other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Area {
     x: i32,
@@ -59,7 +76,8 @@ trait Host {
     fn visible(&self, area: Area) -> bool;
     fn now(&self) -> Duration;
     fn wait(&mut self, timeout: Duration);
-    fn poll(&mut self) -> Outcome<bool>;
+    fn poll(&mut self) -> Outcome<Option<(Self::Target, Area)>>;
+    fn check(&self) -> Outcome;
     fn foreground(&self) -> Option<(Self::Target, Area)>;
     fn create(&mut self, area: Area) -> Outcome<Self::Surface>;
     fn place(&mut self, area: Area) -> Outcome;
@@ -69,15 +87,17 @@ trait Host {
 const TICK: Duration = Duration::from_millis(16);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const LOST: &str = "Прервано: окно игры недоступно или потеряло фокус";
+const INVALID: &str = "Отказ: выберите видимое окно игры";
 const HIDDEN: &str = "Прервано: не удалось проверить видимость и границы слоя";
 
 fn run<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
     if host.has_layer() {
         return Err("Отказ: слой уже существует");
     }
+    let mut started = false;
     host.reserve(Key::Stop)?;
     let result = host.reserve(Key::Select).and_then(|_| {
-        let result = present(host, content);
+        let result = present(host, content, &mut started);
         let removed = !host.has_layer() || host.remove();
         let released = host.release(Key::Select);
         if !removed {
@@ -85,29 +105,37 @@ fn run<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
         }
         released.and(result)
     });
-    let released = host.release(Key::Stop);
-    result.and(released)?;
+    let result = result.and(host.release(Key::Stop));
+    // Запись в перенаправленный stdout может ждать читателя неограниченно долго.
+    if started && !host.has_layer() {
+        result.and(host.report(
+            "Технический старт состоялся (сообщение после снятия). Видимость проверяет игрок",
+        ))?;
+    } else {
+        result?;
+    }
     host.report("Завершено: прошло 10 с, слой снят")
 }
 
-fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
+fn present<H: Host>(
+    host: &mut H,
+    content: impl Content<H::Surface>,
+    confirmed: &mut bool,
+) -> Outcome {
     host.report("За 30 с выберите активное окно игры: Ctrl+Alt+F8. Стоп: Ctrl+Alt+F9")?;
     let deadline = host.now() + TIMEOUT;
-    loop {
+    let (target, initial) = loop {
         let selected = host.poll()?;
         let now = host.now();
         if now >= deadline {
+            host.check()?;
             return Err("Отказ: время выбора игры истекло");
         }
-        if selected {
-            break;
+        if let Some(selected) = selected {
+            break selected;
         }
         host.wait(TICK.min(deadline - now));
-    }
-
-    let (target, initial) = host
-        .foreground()
-        .ok_or("Отказ: выберите видимое окно игры")?;
+    };
     let current_area = |host: &H| {
         host.foreground()
             .filter(|(id, _)| id == &target)
@@ -122,13 +150,14 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
     if current_area(host)? != area {
         return Err(LOST);
     }
+    host.check()?;
     host.place(area)?;
     host.poll()?;
     if current_area(host)? != area || !host.visible(area) {
         return Err(HIDDEN);
     }
     let started = host.now();
-    host.report("Технический старт: размытие на 10 с. Видимость проверяет игрок")?;
+    *confirmed = true;
     let duration = Preset::Blur.duration();
     loop {
         host.poll()?;
@@ -138,13 +167,17 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
         }
         let elapsed = host.now() - started;
         if elapsed >= duration {
-            return Ok(());
+            return host.check();
         }
         if current != area {
-            host.place(current)?;
+            host.check()?;
+            host.place(current)
+                .map_err(|_| "Прервано: не удалось переместить слой")?;
             area = current;
         }
-        content.update(area.size, elapsed)?;
+        content
+            .update(area.size, elapsed)
+            .map_err(|_| "Прервано: не удалось обновить содержимое слоя")?;
         host.wait(TICK.min(duration - elapsed));
     }
 }
