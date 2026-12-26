@@ -168,9 +168,41 @@ mod tests {
     async fn pair() -> (Socket, Socket) {
         let (a, b) = tokio::io::duplex(8192);
         (
-            Socket::from_raw_socket(a, Role::Client, None).await,
+            Socket::from_raw_socket(a, Role::Client, Some(super::super::socket_config())).await,
             Socket::from_raw_socket(b, Role::Server, None).await,
         )
+    }
+
+    #[tokio::test]
+    async fn donation_socket_limits_frame_and_reassembled_message_to_one_mib() {
+        use tokio::io::AsyncWriteExt;
+        use tokio_tungstenite::tungstenite::Error::Capacity;
+
+        for fragmented in [false, true] {
+            let (mut client, mut server) = pair().await;
+            let send = async move {
+                let stream = server.get_mut();
+                // Один кадр отвергается уже по заголовку. В паре оба кадра допустимы.
+                let size = 1_u64 << 20;
+                stream
+                    .write_all(&[if fragmented { 0x01 } else { 0x81 }, 127])
+                    .await
+                    .unwrap();
+                stream
+                    .write_u64(if fragmented { size } else { size + 1 })
+                    .await
+                    .unwrap();
+                if fragmented {
+                    stream.write_all(&vec![b'x'; size as usize]).await.unwrap();
+                    stream.write_all(&[0x80, 1, b'x']).await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(async move { client.next().await }, send);
+            assert!(
+                matches!(result, Some(Err(Capacity(_)))),
+                "fragmented={fragmented}"
+            );
+        }
     }
 
     async fn send(ws: &mut Socket, v: Value) {

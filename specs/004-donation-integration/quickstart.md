@@ -19,6 +19,11 @@ docker run --rm --network none stream-effects:004-local donations test
 конфликт и ручной разбор при ошибке и стопе. `donations run` и лишний
 аргумент должны завершаться с отказом. Наблюдение без настроек — тоже.
 
+Отдельно из корня: `python3 tests/donation_bridge.py` (Python 3 и Mono,
+`mcs` и `mono` в `PATH`). Тест компилирует временные копии действия с
+подменой `args` и `CPH`, проверяет отчёт с пустыми и заданными именами ключей.
+Ожидается `DonationAlertsProbe: OK`. Для Cargo и CI Mono не нужен.
+
 ## Б. Стенд с Streamer.bot без оплаты
 
 1. На одном ПК включить в Streamer.bot локальный WebSocket Server с паролем.

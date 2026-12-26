@@ -17,7 +17,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
-    tungstenite::{Message, Utf8Bytes, protocol::WebSocketConfig},
+    tungstenite::{Error as WsError, Message, Utf8Bytes, protocol::WebSocketConfig},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -354,18 +354,30 @@ async fn process(
     }
 }
 
+fn socket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(LIMIT))
+        .max_frame_size(Some(LIMIT))
+}
+
 async fn connect(port: std::num::NonZeroU16) -> Result<WebSocketStream<TcpStream>, Fault> {
     timeout(WAIT, async {
         let tcp = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port.get()))
             .await
             .map_err(|_| Fault::Lost)?;
-        let cfg = WebSocketConfig::default()
-            .max_message_size(Some(LIMIT))
-            .max_frame_size(Some(LIMIT));
-        client_async_with_config(format!("ws://127.0.0.1:{port}/"), tcp, Some(cfg))
-            .await
-            .map(|(ws, _)| ws)
-            .map_err(|_| Fault::Lost)
+        client_async_with_config(
+            format!("ws://127.0.0.1:{port}/"),
+            tcp,
+            Some(socket_config()),
+        )
+        .await
+        .map(|(ws, _)| ws)
+        .map_err(|error| match error {
+            WsError::Http(response) if matches!(response.status().as_u16(), 401 | 403) => {
+                Fault::Access
+            }
+            _ => Fault::Lost,
+        })
     })
     .await
     .map_err(|_| Fault::Lost)?
@@ -386,23 +398,26 @@ pub(crate) async fn probe(c: Config, mut emit: impl FnMut(Notice)) -> Result<(),
     };
     let mut delay = 1;
     for epoch in 1.. {
-        if let Ok(ws) = connect(c.port).await {
-            let result = observe(ws, &c, password.as_deref(), epoch, |n| {
-                if matches!(n, Notice::Subscribed { .. }) {
-                    delay = 1
-                }
-                emit(n)
-            })
-            .await;
-            match result {
-                Err(Fault::Access) => {
-                    return Err("Проверьте аутентификацию, канал и права; повтор отключён".into());
-                }
-                Err(Fault::Schema) => {
-                    return Err("Проверьте версию, подписки и поля событий; приём закрыт".into());
-                }
-                _ => {}
+        let result = match connect(c.port).await {
+            Ok(ws) => {
+                observe(ws, &c, password.as_deref(), epoch, |n| {
+                    if matches!(n, Notice::Subscribed { .. }) {
+                        delay = 1
+                    }
+                    emit(n)
+                })
+                .await
             }
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(Fault::Access) => {
+                return Err("Проверьте аутентификацию, канал и права; повтор отключён".into());
+            }
+            Err(Fault::Schema) => {
+                return Err("Проверьте версию, подписки и поля событий; приём закрыт".into());
+            }
+            _ => {}
         }
         emit(Notice::Reconnecting);
         sleep(Duration::from_secs(delay)).await;
