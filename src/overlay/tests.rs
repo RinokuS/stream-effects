@@ -1,7 +1,8 @@
 use super::*;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration as D;
 
 const AREA: Area = Area {
@@ -13,10 +14,9 @@ type Surface = Rc<RefCell<Vec<(Size, u128, u128)>>>;
 
 #[derive(Default)]
 struct Desktop {
-    messages: Vec<(u64, &'static str)>,
+    output: OnceCell<(SyncSender<String>, Receiver<String>)>,
     ms: u64,
     steps: VecDeque<u64>,
-    output: Option<std::sync::mpsc::SyncSender<&'static str>>,
     check_delay: Cell<u64>,
     stop_before_show: bool,
     stop_at_end: bool,
@@ -41,18 +41,17 @@ struct Desktop {
     frames: Surface,
 }
 
+impl Desktop {
+    fn messages(&self) -> Vec<String> {
+        self.output.get().unwrap().1.try_iter().collect()
+    }
+}
+
 impl Host for Desktop {
     type Target = (u32, u32);
     type Surface = Surface;
-    fn report(&mut self, line: &'static str) -> Outcome {
-        if let Some(output) = &self.output {
-            if !self.messages.is_empty() {
-                assert!(!self.layer && self.held.is_empty());
-            }
-            output.try_send(line).map_err(|_| "недоступен вывод")?;
-        }
-        self.messages.push((self.ms, line));
-        Ok(())
+    fn output(&self) -> &SyncSender<String> {
+        &self.output.get_or_init(|| sync_channel(32)).0
     }
     fn reserve(&mut self, key: Key) -> Outcome {
         if self.busy == Some(key) {
@@ -106,7 +105,7 @@ impl Host for Desktop {
             .stop
             .is_some_and(|stop| self.now() >= D::from_millis(stop))
         {
-            return Err(STOP);
+            return Err(self.stop("опрос"));
         }
         if self.focus == Focus::Lost {
             return Err(LOST);
@@ -121,6 +120,9 @@ impl Host for Desktop {
         if self.focus != Focus::Waiting {
             return Ok(Some(((1, 2), AREA)));
         }
+        self.report_selection("сообщение", false, || {
+            panic!("обычная проба не запрашивает имя")
+        });
         let selected = self.foreground().ok_or(INVALID)?;
         let ((window, _), _) = selected;
         self.focus = Focus::Watching(window);
@@ -209,15 +211,15 @@ fn repeated_selection_and_preparation_do_not_change_the_display_interval() {
 }
 
 #[test]
-fn missing_hotkey_message_requires_a_fresh_f8_with_modifiers() {
+fn missing_hotkey_message_requires_a_fresh_plain_f8() {
     let mut keys = Selection::new(true);
-    assert!(!keys.pressed(true, true)); // F8 удерживается с предыдущего запуска.
+    assert!(!keys.pressed(true, false)); // F8 удерживается с предыдущего запуска.
     assert!(!keys.pressed(false, false));
-    assert!(!keys.pressed(true, false));
-    assert!(!keys.pressed(true, true)); // Нажали модификаторы после F8.
-    assert!(!keys.pressed(false, true));
-    assert!(keys.pressed(true, true));
     assert!(!keys.pressed(true, true));
+    assert!(!keys.pressed(true, false)); // Отпустили модификатор при зажатой F8.
+    assert!(!keys.pressed(false, false));
+    assert!(keys.pressed(true, false));
+    assert!(!keys.pressed(true, false));
 }
 
 #[test]
@@ -286,6 +288,11 @@ fn stop_wins_before_or_with_selection_during_setup_and_at_deadline() {
             ..Default::default()
         };
         assert!(run(&mut host, Still).unwrap_err().contains("стоп"));
+        let messages = host.messages();
+        assert!(messages.iter().any(|line| line.contains("F9: опрос")));
+        if stop <= select {
+            assert!(!messages.iter().any(|line| line.contains("F8: сообщение")));
+        }
         assert_eq!(host.ms, stop);
         assert_eq!(host.shown.len(), shown);
         assert_eq!(host.removed.len(), usize::from(stop >= 5));
@@ -385,9 +392,9 @@ fn removal_failure_overrides_timeout_stop_and_failed_start() {
         assert!(error.contains("Ошибка снятия") && error.contains("проверьте экран"));
         assert!(
             !host
-                .messages
+                .messages()
                 .iter()
-                .any(|(_, line)| line.contains("Завершено"))
+                .any(|line| line.contains("Завершено"))
         );
         assert_eq!(host.removed.len(), 1);
         assert!(host.held.is_empty());
@@ -404,49 +411,114 @@ fn operator_can_distinguish_waiting_technical_start_completion_and_interruption(
         ..Default::default()
     };
     run(&mut host, Still).unwrap();
-    let [(0, hint), (10_008, start), (10_008, end)] = host.messages[..] else {
-        panic!("{:?}", host.messages);
-    };
-    for text in ["Ctrl+Alt+F8", "Ctrl+Alt+F9", "30"] {
+    let messages = host.messages();
+    let hint = &messages[0];
+    for text in ["F8", "F9", "30"] {
         assert!(hint.contains(text));
     }
-    assert!(start.contains("Технический старт состоялся") && start.contains("игрок"));
-    assert!(end.contains("Завершено") && end.contains("снят"));
+    assert!(!hint.contains("Ctrl") && !hint.contains("Alt"));
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("[3 мс] F8: сообщение"))
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("[8 мс] Фильтр подключён"))
+    );
+    assert!(messages.iter().any(|line| line.contains("[8 мс]")
+        && line.contains("старт")
+        && line.contains("10 с")
+        && line.contains("игрок")));
+    let end = messages.last().unwrap();
+    assert!(end.contains("[10008 мс]"));
+    assert!(end.contains("Завершено"));
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("[10008 мс] Слой снят"))
+    );
 
     let mut host = Desktop {
         stop: Some(50),
         ..Default::default()
     };
     assert!(run(&mut host, Still).unwrap_err().starts_with("Прервано"));
-    assert_eq!(host.messages.len(), 2);
+    assert!(host.messages().last().unwrap().contains("стоп"));
     let mut host = Desktop {
         select: 30_000,
         ..Default::default()
     };
     assert!(run(&mut host, Still).unwrap_err().starts_with("Отказ"));
-    assert_eq!(host.messages.len(), 1);
+    assert!(host.messages().last().unwrap().contains("Отказ"));
+}
+
+#[test]
+fn rejected_selection_still_reports_the_key_before_the_reason() {
+    let mut host = Desktop {
+        change: Some((0, None)),
+        ..Default::default()
+    };
+    assert_eq!(run(&mut host, Still), Err(INVALID));
+    let lines = host.messages();
+    assert!(lines[1].contains("F8: сообщение"));
+    assert!(lines.last().unwrap().contains(INVALID));
+}
+
+#[test]
+fn placement_reports_signed_coordinates_and_scale_only_on_screen_changes() {
+    let host = Desktop::default();
+    let left = Area::from_corners(-1920, -50, 0, 1030).unwrap();
+    let screen = Some((left, false, 144));
+    let mut last: Option<Screen> = None;
+    for (x, current) in [
+        (-1800, screen),
+        (-1799, screen),
+        (-1798, None),
+        (-1797, None),
+    ] {
+        host.report_placement(Area { x, ..AREA }, current, last.replace(current));
+    }
+    let lines = host.messages();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[0].contains("(-1800, 20)") && lines[0].contains("800×600"));
+    assert!(lines[1].contains("(-1920, -50)") && lines[1].contains("1920×1080"));
+    assert!(lines[1].contains("основной: нет") && lines[1].contains("144 DPI (150%)"));
+    assert!(lines[3].contains("недоступны"));
+}
+
+#[test]
+fn debug_selection_only_reports_a_safe_executable_basename() {
+    let host = Desktop::default();
+    let unavailable = "имя недоступно";
+    for (path, name) in [
+        (Some(r"C:\private\Игра.EXE"), "Игра.EXE"),
+        (Some("dir/app.exe"), "app.exe"),
+        (Some("dir/a\nb.exe"), unavailable),
+        (Some("a\u{1b}b.exe"), unavailable),
+        (Some("a\u{202e}b.exe"), unavailable),
+        (None, unavailable),
+    ] {
+        host.report_selection("опрос", true, || path.and_then(executable_name));
+        let lines = host.messages();
+        assert!(lines[0].contains("F8: опрос"));
+        assert_eq!(lines[1], format!("[0 мс] Приложение: {name}"));
+    }
 }
 
 #[test]
 fn stalled_reader_cannot_hold_the_layer_or_hotkeys() {
     for stop in [None, Some(13)] {
-        let (output, reader) = std::sync::mpsc::sync_channel(1);
         let mut host = Desktop {
-            output: Some(output),
+            output: OnceCell::from(sync_channel(1)),
             stop,
             ..Default::default()
         };
-        let error = run(&mut host, Still).unwrap_err();
-        assert!(reader.try_recv().unwrap().contains("Ctrl+Alt+F8"));
-        assert_eq!(
-            error,
-            if stop.is_some() {
-                STOP
-            } else {
-                "недоступен вывод"
-            }
-        );
+        assert_eq!(run(&mut host, Still), stop.map_or(Ok(()), |_| Err(STOP)));
+        assert!(host.messages()[0].contains("F8"));
         assert_eq!(host.removed, [stop.unwrap_or(10_000)]);
+        assert!(!host.layer && host.held.is_empty());
     }
 }
 

@@ -1,22 +1,33 @@
 use super::{
-    Area, Content, Focus, Host, INVALID, Key, LOST, Outcome, STOP, Selection, UNSUPPORTED, run,
+    Area, Content, Focus, Host, INVALID, Key, LOST, Outcome, STOP, Screen, Selection, UNSUPPORTED,
+    executable_name, run,
 };
 use std::cell::Cell;
 use std::io::Write;
 use std::mem::size_of;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Duration;
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::{Compositor, Desktop::DesktopWindowTarget};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::{
     Foundation::{COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::{Dwm::*, Gdi::ClientToScreen},
+    Graphics::{
+        Dwm::*,
+        Gdi::{
+            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+        },
+    },
     System::{
         Console::GetConsoleWindow,
         LibraryLoader::{
             GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
         },
         SystemInformation::OSVERSIONINFOEXW,
+        Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
         WinRT::{Composition::ICompositorDesktopInterop, *},
     },
     UI::{
@@ -26,7 +37,7 @@ use windows::Win32::{
         WindowsAndMessaging::*,
     },
 };
-use windows::core::{HRESULT, Interface, Owned, PCWSTR, Type, s, w};
+use windows::core::{HRESULT, Interface, Owned, PCWSTR, PWSTR, Type, s, w};
 use windows_future::AsyncStatus;
 
 const CLASS: PCWSTR = w!("StreamEffectsOverlay");
@@ -67,11 +78,11 @@ fn supported() -> bool {
     }
 }
 
-pub(super) fn probe(content: impl Content<Surface>) -> Outcome {
+pub(super) fn probe(content: impl Content<Surface>, debug: bool) -> Outcome {
     if !supported() {
         return Err(UNSUPPORTED);
     }
-    // Эти две точки входа отсутствуют в ранних Windows 10, где должны работать demo и репетиция.
+    // Новые точки входа отсутствуют в ранних Windows 10, где должны работать demo и репетиция.
     type SetDpi = unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
     // SAFETY: user32 уже импортирован процессом. Имя и ABI соответствуют winuser.h.
     let set_dpi: SetDpi = unsafe {
@@ -95,7 +106,7 @@ pub(super) fn probe(content: impl Content<Surface>) -> Outcome {
     let result = if previous.0.is_null() {
         Err("Отказ: недоступны физические координаты окна")
     } else {
-        let result = session(&core, content);
+        let result = session(&core, content, debug);
         // SAFETY: возвращаем полученный на этом потоке контекст после снятия окон.
         unsafe { set_dpi(previous) };
         result
@@ -105,7 +116,7 @@ pub(super) fn probe(content: impl Content<Surface>) -> Outcome {
     result
 }
 
-fn session(core: &Owned<HMODULE>, content: impl Content<Surface>) -> Outcome {
+fn session(core: &Owned<HMODULE>, content: impl Content<Surface>, debug: bool) -> Outcome {
     type CreateQueue =
         unsafe extern "system" fn(DispatcherQueueOptions, *mut *mut std::ffi::c_void) -> HRESULT;
     let options = DispatcherQueueOptions {
@@ -123,7 +134,7 @@ fn session(core: &Owned<HMODULE>, content: impl Content<Surface>) -> Outcome {
             .and_then(|| Type::from_abi(raw))
             .map_err(|_| WINDOW_ERROR)?
     };
-    let result = trial(content);
+    let result = trial(content, debug);
     let closed = shutdown(&queue).map_err(|_| "Ошибка завершения очереди Windows");
     result.and(closed)
 }
@@ -160,7 +171,7 @@ unsafe extern "system" fn focus_changed(
     FOCUS.set(FOCUS.get().changed(window));
 }
 
-fn trial(content: impl Content<Surface>) -> Outcome {
+fn trial(content: impl Content<Surface>, debug: bool) -> Outcome {
     FOCUS.set(Focus::Waiting);
     // SAFETY: OUTOFCONTEXT доставляет события в наш поток; Owned снимает подписку там же.
     let hook = unsafe {
@@ -177,10 +188,30 @@ fn trial(content: impl Content<Surface>) -> Outcome {
     if hook.is_invalid() {
         return Err("Отказ: недоступно наблюдение за фокусом игры");
     }
-    let mut desktop = Desktop::new()?;
+    let (output, lines) = sync_channel::<String>(32);
+    let (done, drained) = sync_channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            for line in lines {
+                if writeln!(std::io::stderr(), "{line}").is_err() {
+                    break;
+                }
+            }
+            let _ = done.send(());
+        })
+        .map_err(|_| "Отказ: не удалось запустить вывод диагностики")?;
+    let mut desktop = Desktop::new(debug, output)?;
+    // SAFETY: читаем только число активных мониторов рабочего стола.
+    let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
+    desktop.report(format_args!("Экранов: {count}"));
     let result = run(&mut desktop, content);
-    // SAFETY: служебное окно создано на этом потоке, регистрация сочетаний завершена.
+    // SAFETY: служебное окно создано на этом потоке, регистрация клавиш завершена.
     let closed = unsafe { DestroyWindow(desktop.stop) }.map_err(|_| WINDOW_ERROR);
+    if !desktop.has_layer() {
+        drop(desktop);
+        // Даём читателю дописать итог только после снятия и освобождения клавиш.
+        let _ = drained.recv_timeout(Duration::from_millis(50));
+    }
     result.and(closed)
 }
 
@@ -220,10 +251,37 @@ fn client(window: HWND) -> Option<Area> {
 #[derive(PartialEq, Eq)]
 struct Target(HWND, u32, u32);
 
-fn candidate(window: HWND) -> Option<(Target, Area)> {
+fn snapshot() -> Target {
     let mut pid = 0;
+    // SAFETY: заимствованный HWND и локальный PID относятся к одному запросу выбора.
+    unsafe {
+        let window = GetForegroundWindow();
+        let thread = GetWindowThreadProcessId(window, Some(&mut pid));
+        Target(window, pid, thread)
+    }
+}
+
+fn application(pid: u32) -> Option<String> {
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    // SAFETY: владеем дескриптором до конца запроса; длина буфера задана в единицах UTF-16.
+    unsafe {
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        QueryFullProcessImageNameW(
+            *process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+        .ok()?;
+    }
+    executable_name(&String::from_utf16(&buffer[..length as usize]).ok()?)
+}
+
+fn candidate(target: Target) -> Option<(Target, Area)> {
+    let Target(window, pid, thread) = target;
     let mut class = [0; 256];
-    // SAFETY: системные HWND заимствованы только для запросов; PID и класс пишутся в локальные буферы.
+    // SAFETY: системные HWND заимствованы только для запросов; класс пишется в локальный буфер.
     unsafe {
         if window.is_invalid()
             || window == GetDesktopWindow()
@@ -232,7 +290,6 @@ fn candidate(window: HWND) -> Option<(Target, Area)> {
         {
             return None;
         }
-        let thread = GetWindowThreadProcessId(window, Some(&mut pid));
         if thread == 0 || pid == 0 || pid == std::process::id() {
             return None;
         }
@@ -249,7 +306,7 @@ fn candidate(window: HWND) -> Option<(Target, Area)> {
         {
             return None;
         }
-        Some((Target(window, pid, thread), client(window)?))
+        Some((target, client(window)?))
     }
 }
 
@@ -334,6 +391,9 @@ struct Desktop {
     stop: HWND,
     layer: Option<HWND>,
     selection: Selection,
+    debug: bool,
+    output: SyncSender<String>,
+    screen: Option<Screen>,
     clock: std::time::Instant,
 }
 
@@ -342,19 +402,33 @@ fn down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(key.0.into()) < 0 }
 }
 
-fn ctrl_alt() -> bool {
-    down(VK_CONTROL) && down(VK_MENU) && !down(VK_SHIFT) && !down(VK_LWIN) && !down(VK_RWIN)
+fn modified() -> bool {
+    down(VK_CONTROL) || down(VK_MENU) || down(VK_SHIFT) || down(VK_LWIN) || down(VK_RWIN)
 }
 
-fn select_foreground() -> Outcome<(Target, Area)> {
-    // SAFETY: заимствованный HWND используется только для запросов.
-    let window = unsafe { GetForegroundWindow() };
-    FOCUS.set(Focus::Watching(window));
-    candidate(window).ok_or(INVALID)
+fn screen(window: HWND) -> Screen {
+    type GetDpi = unsafe extern "system" fn(HWND) -> u32;
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: окно слоя существует, размер MONITORINFO указан; ABI из winuser.h, user32 загружена.
+    unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let rect = info.rcMonitor;
+        let area = Area::from_corners(rect.left, rect.top, rect.right, rect.bottom)?;
+        let user = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let dpi: GetDpi = std::mem::transmute(GetProcAddress(user, s!("GetDpiForWindow"))?);
+        let dpi = dpi(window);
+        (dpi != 0).then_some((area, info.dwFlags & MONITORINFOF_PRIMARY != 0, dpi))
+    }
 }
 
 impl Desktop {
-    fn new() -> Outcome<Self> {
+    fn new(debug: bool, output: SyncSender<String>) -> Outcome<Self> {
         // SAFETY: класс принадлежит процессу, служебное окно не имеет видимой поверхности.
         unsafe {
             let instance = register_class()?;
@@ -378,9 +452,20 @@ impl Desktop {
                 stop,
                 layer: None,
                 selection: Selection::new(down(VK_F8)),
+                debug,
+                output,
+                screen: None,
                 clock: std::time::Instant::now(),
             })
         }
+    }
+
+    fn select_foreground(&self, source: &str) -> Outcome<(Target, Area)> {
+        let target = snapshot();
+        FOCUS.set(Focus::Watching(target.0));
+        self.report_selection(source, self.debug, || application(target.1));
+        self.check()?;
+        candidate(target).ok_or(INVALID)
     }
 
     fn binding(&self, key: Key) -> (Option<HWND>, VIRTUAL_KEY) {
@@ -395,22 +480,16 @@ impl Host for Desktop {
     type Surface = Surface;
     type Target = Target;
 
-    fn report(&mut self, line: &'static str) -> Outcome {
-        writeln!(std::io::stdout().lock(), "{line}")
-            .map_err(|_| "Прервано: недоступен вывод сообщений")
+    fn output(&self) -> &SyncSender<String> {
+        &self.output
     }
 
     fn reserve(&mut self, key: Key) -> Outcome {
         let (window, vk) = self.binding(key);
         // SAFETY: регистрируем только для своего служебного окна или текущего потока.
         unsafe {
-            RegisterHotKey(
-                window,
-                vk.0.into(),
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                vk.0.into(),
-            )
-            .map_err(|_| "Отказ: сочетание занято или уже запущена проба")
+            RegisterHotKey(window, vk.0.into(), MOD_NOREPEAT, vk.0.into())
+                .map_err(|_| "Отказ: клавиша занята или уже запущена проба")
         }
     }
 
@@ -418,19 +497,22 @@ impl Host for Desktop {
         let (window, vk) = self.binding(key);
         // SAFETY: те же окно, поток и идентификатор, что при регистрации.
         unsafe {
-            UnregisterHotKey(window, vk.0.into()).map_err(|_| "Ошибка освобождения сочетания")
+            UnregisterHotKey(window, vk.0.into()).map_err(|_| "Ошибка освобождения клавиши")
         }
     }
 
     fn check(&self) -> Outcome {
-        if down(VK_F9) && ctrl_alt() {
-            return Err(STOP);
-        }
         let mut msg = MSG::default();
         // SAFETY: отдельное служебное окно позволяет забрать стоп даже из-за потока повторов F8.
         unsafe {
             if PeekMessageW(&mut msg, Some(self.stop), WM_HOTKEY, WM_HOTKEY, PM_REMOVE).as_bool() {
-                return Err(STOP);
+                if msg.message == WM_QUIT {
+                    return Err(STOP);
+                }
+                return Err(self.stop("сообщение"));
+            }
+            if down(VK_F9) && !modified() {
+                return Err(self.stop("опрос"));
             }
             if !IsWindow(Some(self.stop)).as_bool() {
                 return Err("Прервано: недоступен аварийный стоп");
@@ -454,10 +536,10 @@ impl Host for Desktop {
                 }
                 match msg.message {
                     WM_QUIT => return Err(STOP),
-                    WM_HOTKEY if msg.hwnd == self.stop => return Err(STOP),
+                    WM_HOTKEY if msg.hwnd == self.stop => return Err(self.stop("сообщение")),
                     WM_HOTKEY if msg.wParam.0 == usize::from(VK_F8.0) => {
                         if FOCUS.get() == Focus::Waiting {
-                            selected = Some(select_foreground()?);
+                            selected = Some(self.select_foreground("сообщение")?);
                         }
                     }
                     _ => {
@@ -467,8 +549,8 @@ impl Host for Desktop {
             }
         }
         // В полноэкранной игре WM_HOTKEY может не дойти до очереди пробы.
-        if FOCUS.get() == Focus::Waiting && self.selection.pressed(down(VK_F8), ctrl_alt()) {
-            selected = Some(select_foreground()?);
+        if FOCUS.get() == Focus::Waiting && self.selection.pressed(down(VK_F8), modified()) {
+            selected = Some(self.select_foreground("опрос")?);
         }
         self.check()?;
         Ok(selected)
@@ -491,8 +573,7 @@ impl Host for Desktop {
     }
 
     fn foreground(&self) -> Option<(Target, Area)> {
-        // SAFETY: заимствованный HWND используется только для запросов.
-        candidate(unsafe { GetForegroundWindow() })
+        candidate(snapshot())
     }
 
     fn has_layer(&self) -> bool {
@@ -506,7 +587,12 @@ impl Host for Desktop {
     }
 
     fn place(&mut self, area: Area) -> Outcome {
-        place(self.layer.ok_or(WINDOW_ERROR)?, area)
+        let window = self.layer.ok_or(WINDOW_ERROR)?;
+        place(window, area)?;
+        let screen = screen(window);
+        let previous = self.screen.replace(screen);
+        self.report_placement(area, screen, previous);
+        Ok(())
     }
 
     fn visible(&self, area: Area) -> bool {

@@ -1,6 +1,8 @@
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
 use crate::{Error, Preset};
+use std::fmt;
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -11,16 +13,24 @@ mod tests;
 mod windows;
 
 pub fn blur() -> Result<(), Error> {
+    blur_with_debug(false)
+}
+
+pub fn blur_with_debug(debug: bool) -> Result<(), Error> {
     #[cfg(windows)]
-    return windows::probe(blur::Blur::default()).map_err(Into::into);
+    return windows::probe(blur::Blur::default(), debug).map_err(Into::into);
     #[cfg(not(windows))]
-    Err(UNSUPPORTED.into())
+    {
+        let _ = debug;
+        Err(UNSUPPORTED.into())
+    }
 }
 
 const UNSUPPORTED: &str = "Отказ: для размытия требуется Windows 11 x64";
 const REMOVAL: &str = "Ошибка снятия слоя. Процесс завершается, проверьте экран";
 type Outcome<T = ()> = Result<T, &'static str>;
 type Size = (i32, i32);
+type Screen = Option<(Area, bool, u32)>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Key {
@@ -39,10 +49,26 @@ impl Selection {
         Self { f8_down }
     }
 
-    fn pressed(&mut self, f8_down: bool, ctrl_alt: bool) -> bool {
+    fn pressed(&mut self, f8_down: bool, modified: bool) -> bool {
         let was_down = std::mem::replace(&mut self.f8_down, f8_down);
-        ctrl_alt && f8_down && !was_down
+        !modified && f8_down && !was_down
     }
+}
+
+fn executable_name(path: &str) -> Option<String> {
+    let name = path.rsplit(['\\', '/']).next()?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty()
+        || !extension.eq_ignore_ascii_case("exe")
+        || name.chars().any(|c| {
+            c.is_control()
+                || matches!(c, ':' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return None;
+    }
+    Some(name.to_owned())
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -76,6 +102,16 @@ impl Area {
     }
 }
 
+impl fmt::Display for Area {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "({}, {}), {}×{} пикс.",
+            self.x, self.y, self.size.0, self.size.1
+        )
+    }
+}
+
 trait Content<S> {
     fn mount(&mut self, surface: &S, size: Size) -> Outcome;
     fn update(&mut self, size: Size, elapsed: Duration) -> Outcome;
@@ -84,7 +120,42 @@ trait Content<S> {
 trait Host {
     type Target: Eq;
     type Surface;
-    fn report(&mut self, line: &'static str) -> Outcome;
+    fn output(&self) -> &SyncSender<String>;
+    fn report(&self, line: impl fmt::Display) {
+        let _ = self
+            .output()
+            .try_send(format!("[{} мс] {line}", self.now().as_millis()));
+    }
+    fn report_selection(&self, source: &str, debug: bool, lookup: impl FnOnce() -> Option<String>) {
+        self.report(format_args!("F8: {source}"));
+        if debug {
+            let name = lookup();
+            self.report(format_args!(
+                "Приложение: {}",
+                name.as_deref().unwrap_or("имя недоступно")
+            ));
+        }
+    }
+    fn stop(&self, source: &str) -> &'static str {
+        self.report(format_args!("F9: {source}"));
+        STOP
+    }
+    fn report_placement(&self, area: Area, screen: Screen, previous: Option<Screen>) {
+        if previous == Some(screen) {
+            return;
+        }
+        self.report(format_args!("Слой совпадает с целью: {area}"));
+        match screen {
+            Some((bounds, primary, dpi)) => {
+                let primary = if primary { "да" } else { "нет" };
+                self.report(format_args!(
+                    "Экран слоя: {bounds}, основной: {primary}, {dpi} DPI ({}%)",
+                    (dpi * 100 + 48) / 96
+                ));
+            }
+            None => self.report("Экран слоя и DPI недоступны"),
+        }
+    }
     fn reserve(&mut self, key: Key) -> Outcome;
     fn release(&mut self, key: Key) -> Outcome;
     fn has_layer(&self) -> bool;
@@ -109,44 +180,34 @@ fn run<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
     if host.has_layer() {
         return Err("Отказ: слой уже существует");
     }
-    let mut started = false;
     host.reserve(Key::Stop)?;
     let result = host.reserve(Key::Select).and_then(|_| {
-        let result = present(host, content, &mut started);
-        let removed = !host.has_layer() || host.remove();
+        let result = present(host, content);
+        let had_layer = host.has_layer();
+        let removed = !had_layer || host.remove();
         let released = host.release(Key::Select);
         if !removed {
             return Err(REMOVAL);
         }
+        if had_layer {
+            host.report("Слой снят");
+        }
         released.and(result)
     });
     let result = result.and(host.release(Key::Stop));
-    // Запись в перенаправленный stdout может ждать читателя неограниченно долго.
-    if started && !host.has_layer() {
-        result.and(host.report(
-            "Технический старт состоялся (сообщение после снятия). Видимость проверяет игрок",
-        ))?;
-    } else {
-        result?;
-    }
-    host.report("Завершено: прошло 10 с, слой снят")
+    host.report(result.err().unwrap_or("Завершено: прошло 10 с"));
+    result
 }
 
-fn present<H: Host>(
-    host: &mut H,
-    content: impl Content<H::Surface>,
-    confirmed: &mut bool,
-) -> Outcome {
-    host.report("За 30 с выберите активное окно игры: удерживайте Ctrl+Alt+F8 полсекунды. Стоп: Ctrl+Alt+F9")?;
+fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
+    host.report("За 30 с выберите активное окно игры: F8. Стоп: F9. Обе клавиши без модификаторов");
     let deadline = host.now() + TIMEOUT;
     let (target, initial) = loop {
         let selected = host.poll()?;
         let now = host.now();
         if now >= deadline {
             host.check()?;
-            return Err(
-                "Отказ: за 30 с не получено Ctrl+Alt+F8. Попробуйте удержать сочетание в окне без рамки",
-            );
+            return Err("Отказ: за 30 с не получено F8. Попробуйте в окне без рамки");
         }
         if let Some(selected) = selected {
             break selected;
@@ -159,10 +220,12 @@ fn present<H: Host>(
             .map(|(_, area)| area)
             .ok_or(LOST)
     };
+    host.report(format_args!("Цель: {initial}"));
     let surface = host.create(initial)?;
     let mut content = content;
     let mut area = current_area(host)?;
     content.mount(&surface, area.size)?;
+    host.report("Фильтр подключён");
     host.poll()?;
     if current_area(host)? != area {
         return Err(LOST);
@@ -174,8 +237,11 @@ fn present<H: Host>(
         return Err(HIDDEN);
     }
     let started = host.now();
-    *confirmed = true;
     let duration = Preset::Blur.duration();
+    host.report(format_args!(
+        "Технический старт, таймер {} с. Видимость проверяет игрок",
+        duration.as_secs()
+    ));
     loop {
         host.poll()?;
         let current = current_area(host)?;
