@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod blur;
+mod obs;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
@@ -30,11 +31,19 @@ pub fn blur() -> Result<(), Error> {
 }
 
 pub fn blur_with_debug(debug: bool) -> Result<(), Error> {
+    probe(debug, false)
+}
+
+pub fn blur_with_obs(debug: bool) -> Result<(), Error> {
+    probe(debug, true)
+}
+
+fn probe(debug: bool, obs: bool) -> Result<(), Error> {
     #[cfg(windows)]
-    return windows::probe(blur::Blur::new(debug), debug);
+    return windows::probe(blur::Blur::new(debug), windows::Options { debug, obs });
     #[cfg(not(windows))]
     {
-        let _ = debug;
+        let _ = (debug, obs);
         Err(UNSUPPORTED.into())
     }
 }
@@ -222,6 +231,10 @@ trait Content<S> {
 trait Host {
     type Target: Eq;
     type Surface;
+    type Mapping: std::ops::Deref<Target = obs::Signal>;
+    fn obs_enabled(&self) -> bool;
+    fn open_obs(&self) -> Option<Self::Mapping>;
+    fn uptime_ms(&self) -> u64;
     fn output(&self) -> &SyncSender<String>;
     fn report(&self, line: impl fmt::Display) {
         report(self.output(), self.now(), line);
@@ -370,7 +383,13 @@ fn run<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
     }
     host.reserve(Key::Stop)?;
     let result = host.reserve(Key::Select).and_then(|_| {
-        let result = present(host, content);
+        let mut publication = None;
+        let result = present(host, content, &mut publication);
+        if let Some(mut publication) = publication
+            && let Some(message) = publication.stop()
+        {
+            host.report(message);
+        }
         let had_layer = host.has_layer();
         let removal = if had_layer && !host.remove() {
             host.report(REMOVAL);
@@ -388,7 +407,11 @@ fn run<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
     result.and(host.release(Key::Stop))
 }
 
-fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome {
+fn present<H: Host>(
+    host: &mut H,
+    content: impl Content<H::Surface>,
+    publication: &mut Option<obs::Publication<H::Mapping>>,
+) -> Outcome {
     host.report("За 30 с выберите активное окно игры: F8. Стоп: F9. Обе клавиши без модификаторов");
     let deadline = host.now() + TIMEOUT;
     let (target, initial) = loop {
@@ -433,10 +456,16 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
         host.wait(TICK.min(*deadline - now));
     }
     host.report("Фильтр подключён");
+    let current = host.target_area(&target);
+    host.check()?;
+    if current? != area {
+        return Err(LOST);
+    }
     host.place(area)?;
     host.poll()?;
     ensure_order(host, &target, area, None)?;
     let started = host.now();
+    let obs_started = host.obs_enabled().then(|| host.uptime_ms());
     let duration = Preset::Blur.duration();
     let deadline = started + duration;
     let mut next_order = started + ORDER_INTERVAL;
@@ -444,6 +473,14 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
         "Технический старт, таймер {} с. Видимость проверяет игрок",
         duration.as_secs()
     ));
+    if let Some(obs_started) = obs_started {
+        *publication = host.open_obs().and_then(|mapping| {
+            obs::Publication::start(mapping, obs_started, || host.uptime_ms(), host.debug())
+        });
+        if publication.is_none() {
+            host.report(obs::WARNING);
+        }
+    }
     loop {
         host.poll()?;
         let current = host.target_area(&target)?;
@@ -467,6 +504,11 @@ fn present<H: Host>(host: &mut H, content: impl Content<H::Surface>) -> Outcome 
         let elapsed = host.now() - started;
         if elapsed >= duration {
             return host.check();
+        }
+        if let Some(trial) = publication
+            && let Some(message) = trial.update(|| host.uptime_ms())
+        {
+            host.report(message);
         }
         content
             .update(&surface, area.size, elapsed)

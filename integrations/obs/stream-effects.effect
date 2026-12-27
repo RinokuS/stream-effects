@@ -1,0 +1,56 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform float frame_width;
+uniform float frame_height;
+uniform bool marker;
+
+sampler_state game_sampler {
+    Filter = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct Vertex {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+Vertex project(Vertex v)
+{
+    v.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+    return v;
+}
+
+float4 blur_game(float2 uv, float2 dimensions)
+{
+    // Bilinear sampling covers 13x13 pixels. Each axis has total weight 14.
+    float4 color = float4(0.0, 0.0, 0.0, 0.0);
+    for (int y = -3; y <= 3; ++y) {
+        float wy = y == 0 ? 2.0 : 4.0 - abs(y);
+        for (int x = -3; x <= 3; ++x) {
+            float wx = x == 0 ? 2.0 : 4.0 - abs(x);
+            float2 tap = float2(x, y);
+            float2 delta = (2.0 * tap - 0.5 * sign(tap)) / dimensions;
+            color += image.Sample(game_sampler, uv + delta) * (wx * wy);
+        }
+    }
+    return color / 196.0;
+}
+
+float4 compose(Vertex v) : TARGET
+{
+    float2 dimensions = float2(frame_width, frame_height);
+    float2 pixel = v.uv * dimensions;
+    if (marker && pixel.x < 32.0 && pixel.y < 32.0)
+        return float4(1.0, 0.0, 0.4, 1.0);
+    return blur_game(v.uv, dimensions);
+}
+
+technique Draw
+{
+    pass
+    {
+        vertex_shader = project(v);
+        pixel_shader = compose(v);
+    }
+}

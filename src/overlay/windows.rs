@@ -1,6 +1,6 @@
 use super::{
     Area, Content, Diagnostics, Error, Focus, Host, INVALID, Key, LOST, Outcome, STOP, Screen,
-    Selection, TimedSelection, UNSUPPORTED, executable_name, run, with_diagnostics,
+    Selection, TimedSelection, UNSUPPORTED, executable_name, obs, run, with_diagnostics,
 };
 use std::cell::Cell;
 use std::mem::size_of;
@@ -25,7 +25,7 @@ use windows::Win32::{
         LibraryLoader::{
             GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
         },
-        SystemInformation::OSVERSIONINFOEXW,
+        SystemInformation::{GetTickCount64, OSVERSIONINFOEXW},
         Threading::{
             OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
@@ -81,7 +81,12 @@ fn supported() -> bool {
     }
 }
 
-pub(super) fn probe(content: impl Content<Surface>, debug: bool) -> Result<(), Error> {
+pub(super) struct Options {
+    pub debug: bool,
+    pub obs: bool,
+}
+
+pub(super) fn probe(content: impl Content<Surface>, options: Options) -> Result<(), Error> {
     if !supported() {
         return Err(UNSUPPORTED.into());
     }
@@ -110,7 +115,7 @@ pub(super) fn probe(content: impl Content<Surface>, debug: bool) -> Result<(), E
         Err("Отказ: недоступны физические координаты окна".into())
     } else {
         let result = with_diagnostics(std::io::stderr(), |diagnostics| {
-            session(&core, content, debug, diagnostics)
+            session(&core, content, options, diagnostics)
         });
         // SAFETY: возвращаем полученный на этом потоке контекст после снятия окон.
         unsafe { set_dpi(previous) };
@@ -124,12 +129,12 @@ pub(super) fn probe(content: impl Content<Surface>, debug: bool) -> Result<(), E
 fn session(
     core: &Owned<HMODULE>,
     content: impl Content<Surface>,
-    debug: bool,
+    options: Options,
     diagnostics: Diagnostics,
 ) -> Outcome {
     type CreateQueue =
         unsafe extern "system" fn(DispatcherQueueOptions, *mut *mut std::ffi::c_void) -> HRESULT;
-    let options = DispatcherQueueOptions {
+    let queue_options = DispatcherQueueOptions {
         dwSize: size_of::<DispatcherQueueOptions>() as u32,
         threadType: DQTYPE_THREAD_CURRENT,
         apartmentType: DQTAT_COM_NONE,
@@ -140,11 +145,11 @@ fn session(
             GetProcAddress(**core, s!("CreateDispatcherQueueController")).ok_or(UNSUPPORTED)?,
         );
         let mut raw = std::ptr::null_mut();
-        create(options, &mut raw)
+        create(queue_options, &mut raw)
             .and_then(|| Type::from_abi(raw))
             .map_err(|_| WINDOW_ERROR)?
     };
-    let result = trial(content, debug, diagnostics);
+    let result = trial(content, options, diagnostics);
     let closed = shutdown(&queue).map_err(|_| "Ошибка завершения очереди Windows");
     result.and(closed)
 }
@@ -181,7 +186,7 @@ unsafe extern "system" fn focus_changed(
     FOCUS.set(FOCUS.get().changed(window));
 }
 
-fn trial(content: impl Content<Surface>, debug: bool, diagnostics: Diagnostics) -> Outcome {
+fn trial(content: impl Content<Surface>, options: Options, diagnostics: Diagnostics) -> Outcome {
     FOCUS.set(Focus::Waiting);
     // SAFETY: OUTOFCONTEXT доставляет события в наш поток; Owned снимает подписку там же.
     let hook = unsafe {
@@ -198,11 +203,11 @@ fn trial(content: impl Content<Surface>, debug: bool, diagnostics: Diagnostics) 
     if hook.is_invalid() {
         return Err("Отказ: недоступно наблюдение за фокусом игры");
     }
-    let mut desktop = Desktop::new(debug, diagnostics)?;
+    let mut desktop = Desktop::new(options, diagnostics)?;
     // SAFETY: читаем только число активных мониторов рабочего стола.
     let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
     desktop.report(format_args!("Экранов: {count}"));
-    if debug {
+    if desktop.debug() {
         desktop.report("Поверх размытия слева сверху ожидается малиновая метка 32×32 пикселя");
     }
     let result = run(&mut desktop, content);
@@ -398,7 +403,7 @@ struct Desktop {
     stop: HWND,
     layer: Option<HWND>,
     selection: Selection,
-    debug: bool,
+    options: Options,
     diagnostics: Diagnostics,
     screen: Option<Screen>,
 }
@@ -434,7 +439,7 @@ fn screen(window: HWND) -> Screen {
 }
 
 impl Desktop {
-    fn new(debug: bool, diagnostics: Diagnostics) -> Outcome<Self> {
+    fn new(options: Options, diagnostics: Diagnostics) -> Outcome<Self> {
         // SAFETY: класс принадлежит процессу, служебное окно не имеет видимой поверхности.
         unsafe {
             let instance = register_class()?;
@@ -458,7 +463,7 @@ impl Desktop {
                 stop,
                 layer: None,
                 selection: Selection::new(down(VK_F8)),
-                debug,
+                options,
                 diagnostics,
                 screen: None,
             })
@@ -469,7 +474,7 @@ impl Desktop {
         let received = self.now();
         let target = snapshot();
         FOCUS.set(Focus::Watching(target.0));
-        self.report_selection(source, self.debug, || application(target.1));
+        self.report_selection(source, self.debug(), || application(target.1));
         self.check()?;
         Ok((received, candidate(target).ok_or(INVALID)?))
     }
@@ -485,6 +490,20 @@ impl Desktop {
 impl Host for Desktop {
     type Surface = Surface;
     type Target = Target;
+    type Mapping = obs::Mapping;
+
+    fn obs_enabled(&self) -> bool {
+        self.options.obs
+    }
+
+    fn open_obs(&self) -> Option<Self::Mapping> {
+        obs::Mapping::open()
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        // SAFETY: чтение времени с запуска ОС без передачи указателей.
+        unsafe { GetTickCount64() }
+    }
 
     fn output(&self) -> &SyncSender<String> {
         &self.diagnostics.output
@@ -606,7 +625,7 @@ impl Host for Desktop {
     }
 
     fn debug(&self) -> bool {
-        self.debug
+        self.options.debug
     }
 
     fn topmost(&self, target: &Self::Target) -> (Option<bool>, Option<bool>) {

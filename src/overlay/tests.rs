@@ -3,6 +3,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::rc::Rc;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration as D;
 
@@ -19,7 +20,7 @@ struct Desktop {
     lines: OnceCell<Receiver<String>>,
     ms: u64,
     steps: VecDeque<u64>,
-    check_delay: Cell<u64>,
+    check_delay: Rc<Cell<u64>>,
     delay_area_at: Option<u64>,
     stop_at_end: bool,
     switch_on_select: bool,
@@ -38,6 +39,11 @@ struct Desktop {
     fail_create: bool,
     fail_place: Option<u64>,
     debug: bool,
+    obs: bool,
+    channel: Option<Rc<obs::Signal>>,
+    opened: Cell<usize>,
+    open_delay: u64,
+    observed: Vec<u64>,
     styles: (Option<bool>, Option<bool>),
     style_reads: Cell<usize>,
     orders: VecDeque<(Option<bool>, u64)>,
@@ -71,6 +77,22 @@ impl Desktop {
 impl Host for Desktop {
     type Target = (u32, u32);
     type Surface = Surface;
+    type Mapping = Rc<obs::Signal>;
+    fn obs_enabled(&self) -> bool {
+        self.obs
+    }
+    fn open_obs(&self) -> Option<Self::Mapping> {
+        assert!(self.obs && !self.measured.is_empty());
+        self.opened.set(self.opened.get() + 1);
+        if self.open_delay != 0 {
+            self.check_delay.set(self.open_delay);
+            self.channel.as_ref()?.ready.store(self.uptime_ms(), SeqCst);
+        }
+        self.channel.clone()
+    }
+    fn uptime_ms(&self) -> u64 {
+        1000 + self.ms + self.check_delay.get()
+    }
     fn output(&self) -> &SyncSender<String> {
         self.output.get_or_init(|| {
             let (output, lines) = sync_channel(32);
@@ -103,6 +125,14 @@ impl Host for Desktop {
     }
     fn wait(&mut self, timeout: D) {
         assert!(timeout > D::ZERO && timeout <= D::from_millis(16));
+        if let Some(signal) = &self.channel {
+            let command = signal.command.load(SeqCst);
+            if command != 0 && self.observed.last() != Some(&command) {
+                self.observed.push(command);
+            }
+            signal.ack.store(command, SeqCst);
+            signal.ready.store(self.uptime_ms(), SeqCst);
+        }
         let timeout = timeout.as_millis() as u64;
         if let Some(step) = self.steps.pop_front() {
             self.ms += step.min(timeout);
@@ -164,13 +194,14 @@ impl Host for Desktop {
         if self.delay_area_at == Some(self.ms) && !self.frames.borrow().is_empty() {
             self.check_delay.set(1);
         }
-        let area = if self.ms < 500 {
+        let now = self.ms + self.check_delay.get();
+        let area = if now < 500 {
             AREA
         } else {
             self.moved.unwrap_or(AREA)
         };
         let id = match self.change {
-            Some((time, target)) if self.ms >= time => target?,
+            Some((time, target)) if now >= time => target?,
             _ => (1, 2),
         };
         Some((id, area))
@@ -214,6 +245,10 @@ impl Host for Desktop {
     }
     fn remove(&mut self) -> bool {
         assert_eq!(self.held, [Key::Stop, Key::Select]);
+        if let Some(signal) = &self.channel {
+            assert_eq!(signal.command.load(SeqCst), 0);
+            assert_eq!(Rc::strong_count(signal), 1);
+        }
         self.removed.push(self.ms + self.check_delay.get());
         assert_eq!(Rc::strong_count(&self.frames), 1);
         self.layer = self.fail_remove;
@@ -230,6 +265,188 @@ impl Content<Surface> for Still {
     fn update(&mut self, _: &Surface, _: Size, _: D) -> Outcome {
         Ok(())
     }
+}
+
+#[test]
+fn obs_only_follows_the_verified_local_start_until_any_exit() {
+    for (stop, change, fail_remove, expected, end) in [
+        (None, None, false, Ok(()), 10100),
+        (Some(180), None, false, Err(STOP), 180),
+        (None, Some((223, None)), false, Err(LOST), 223),
+        (Some(180), None, true, Err(REMOVAL), 180),
+    ] {
+        let mut host = Desktop {
+            obs: true,
+            debug: true,
+            channel: Some(Rc::default()),
+            select: 40,
+            preparation: 33,
+            orders: [(Some(true), 27)].into(),
+            stop,
+            change,
+            fail_remove,
+            ..Default::default()
+        };
+        assert_eq!(run(&mut host, Still), expected);
+        assert_eq!(host.opened.get(), 1);
+        assert_eq!(host.observed, [4402]);
+        assert_eq!(host.removed, [end]);
+        let messages = host.messages().join("\n");
+        assert!(messages.contains("OBS: обработчик") && !messages.contains(obs::WARNING));
+    }
+}
+
+#[test]
+fn opening_obs_cannot_move_the_local_start_or_publish_a_late_trial() {
+    for (open_delay, expected) in [(300, &[][..]), (90, &[4065][..])] {
+        let mut host = Desktop {
+            obs: true,
+            select: 16,
+            channel: Some(Rc::default()),
+            open_delay,
+            ..Default::default()
+        };
+        run(&mut host, Still).unwrap();
+        assert_eq!(host.observed, expected);
+        assert_eq!(host.removed, [10_016]);
+        assert_eq!(
+            host.messages().join("\n").contains(obs::WARNING),
+            expected.is_empty()
+        );
+    }
+}
+
+#[test]
+fn failed_preparation_never_opens_obs_and_update_failure_revokes_immediately() {
+    for started in [false, true] {
+        let mut host = Desktop {
+            obs: true,
+            select: 16,
+            channel: Some(Rc::default()),
+            orders: [(started.then_some(true), 0)].into(),
+            ..Default::default()
+        };
+        assert!(run(&mut host, Broken { mount: false }).is_err());
+        assert_eq!(host.opened.get(), usize::from(started));
+        assert_eq!(host.removed, [16]);
+        assert_eq!(host.messages().join("\n").contains(obs::WARNING), started);
+    }
+}
+
+#[test]
+fn optional_or_unavailable_obs_does_not_change_local_timing() {
+    for (enabled, mapped) in [(false, true), (true, false), (true, true)] {
+        let mut host = Desktop {
+            obs: enabled,
+            channel: mapped.then(Rc::default), // Область есть, но первый кадр ещё не отрисован.
+            ..Default::default()
+        };
+        run(&mut host, Still).unwrap();
+        assert_eq!(host.removed, [10000]);
+        assert_eq!(host.opened.get(), usize::from(enabled));
+        assert!(host.observed.is_empty());
+        let messages = host.messages().join("\n");
+        assert_eq!(messages.matches(obs::WARNING).count(), usize::from(enabled));
+        assert_eq!(messages.contains("OBS:"), enabled);
+    }
+}
+
+#[test]
+fn obs_requires_fresh_readiness_and_does_not_replace_an_active_trial() {
+    let shared = obs::Signal::default();
+    assert_eq!(size_of::<obs::Signal>(), 32);
+    for ready in [0, 749, 1001, u64::MAX] {
+        shared.ready.store(ready, SeqCst);
+        assert!(obs::Publication::start(&shared, 1000, || 1000, false).is_none());
+        assert_eq!(shared.command.load(SeqCst), 0);
+    }
+    shared.ready.store(750, SeqCst);
+    shared.command.store(3001, SeqCst);
+    shared.heartbeat.store(950, SeqCst);
+    assert!(obs::Publication::start(&shared, 1000, || 1000, false).is_none());
+    assert_eq!(shared.heartbeat.load(SeqCst), 950);
+    assert_eq!(shared.command.load(SeqCst), 3001);
+
+    // После аварии старый сигнал не должен мешать следующей пробе.
+    shared.ready.store(1450, SeqCst);
+    let mut trial = obs::Publication::start(&shared, 1450, || 1450, true).unwrap();
+    assert_eq!(shared.command.load(SeqCst), 5802);
+    shared.command.store(6001, SeqCst);
+    assert_eq!(trial.stop(), Some(obs::WARNING));
+    assert_eq!(shared.command.load(SeqCst), 6001);
+}
+
+#[test]
+fn obs_acknowledgement_heartbeat_and_stop_belong_to_one_start() {
+    for (debug, command) in [(false, 4001), (true, 4002)] {
+        let shared = obs::Signal::default();
+        shared.ready.store(750, SeqCst);
+        let mut trial = obs::Publication::start(&shared, 1000, || 1000, debug).unwrap();
+        assert_eq!(shared.command.load(SeqCst), command);
+        shared.ready.store(1099, SeqCst);
+        assert_eq!(trial.update(|| 1099), None);
+        assert_eq!(shared.heartbeat.load(SeqCst), 1000);
+        assert_eq!(trial.update(|| 1100), None);
+        assert_eq!(shared.heartbeat.load(SeqCst), 1100);
+        shared.ack.store(command, SeqCst);
+        assert!(trial.update(|| 1250).unwrap().contains("обработчик"));
+        assert_eq!(trial.update(|| 1251), None);
+        assert_eq!(shared.command.load(SeqCst), command);
+        assert_eq!(trial.stop(), None);
+        assert_eq!(shared.command.load(SeqCst), 0);
+    }
+}
+
+#[test]
+fn obs_failure_warns_once_and_reconnection_does_not_replay() {
+    for failure in ["timeout", "lost ack", "stale", "paused"] {
+        let shared = obs::Signal::default();
+        shared.ready.store(1000, SeqCst);
+        let mut trial = obs::Publication::start(&shared, 1000, || 1000, false).unwrap();
+        if failure != "timeout" {
+            shared.ack.store(4001, SeqCst);
+            assert_ne!(trial.update(|| 1001), Some(obs::WARNING));
+        }
+        let when = match failure {
+            "timeout" => {
+                shared.ack.store(3999, SeqCst);
+                assert_eq!(trial.update(|| 1249), None);
+                1250
+            }
+            "lost ack" => {
+                shared.ack.store(0, SeqCst);
+                1016
+            }
+            "stale" => 1251,
+            _ => {
+                shared.ready.store(1500, SeqCst);
+                1500
+            }
+        };
+        assert_eq!(trial.update(|| when), Some(obs::WARNING), "{failure}");
+        assert_eq!(shared.command.load(SeqCst), 0);
+        shared.ready.store(1600, SeqCst);
+        shared.ack.store(4001, SeqCst);
+        assert_eq!(trial.update(|| 1600), None);
+        assert_eq!(trial.stop(), None);
+        assert_eq!(shared.command.load(SeqCst), 0);
+    }
+}
+
+#[test]
+fn obs_expiring_one_system_tick_before_the_window_is_not_a_disconnect() {
+    let shared = obs::Signal::default();
+    shared.ready.store(1000, SeqCst);
+    let mut trial = obs::Publication::start(&shared, 1000, || 1000, false).unwrap();
+    shared.ack.store(4001, SeqCst);
+    for now in (1000..11000).step_by(100) {
+        shared.ready.store(now, SeqCst);
+        assert_ne!(trial.update(|| now), Some(obs::WARNING));
+    }
+    shared.ack.store(0, SeqCst);
+    assert_eq!(trial.update(|| 11000), None);
+    assert_eq!(shared.command.load(SeqCst), 0);
+    assert_eq!(shared.heartbeat.load(SeqCst), 10900);
 }
 
 struct Animation;
@@ -833,6 +1050,41 @@ fn returning_to_the_original_window_between_polls_cannot_resume() {
     };
     assert_eq!(run(&mut host, Still), Err(LOST));
     assert_eq!(host.removed, [13]);
+}
+
+#[test]
+fn target_or_bounds_changing_during_final_ready_check_prevent_show() {
+    struct Finishing(Rc<Cell<u64>>);
+    impl Content<Surface> for Finishing {
+        fn mount(&mut self, surface: &Surface, size: Size) -> Outcome {
+            Still.mount(surface, size)
+        }
+        fn ready(&mut self, _: &Surface) -> Outcome<bool> {
+            self.0.set(1);
+            Ok(true)
+        }
+        fn update(&mut self, _: &Surface, _: Size, _: D) -> Outcome {
+            unreachable!()
+        }
+    }
+
+    for (change, moved) in [
+        (Some((500, Some((1, 9)))), None),
+        (None, Some(Area { x: 25, ..AREA })),
+    ] {
+        let mut host = Desktop {
+            preparation: 499,
+            change,
+            moved,
+            obs: true,
+            ..Default::default()
+        };
+        let filter = Finishing(host.check_delay.clone());
+        assert_eq!(run(&mut host, filter), Err(LOST));
+        assert!(host.shown.is_empty());
+        assert_eq!(host.opened.get(), 0);
+        assert_eq!(host.removed, [500]);
+    }
 }
 
 #[test]

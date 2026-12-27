@@ -65,6 +65,10 @@ fn main() -> ExitCode {
         stream_effects::overlay::blur()
     } else if args == ["windows", "blur", "--debug"] {
         stream_effects::overlay::blur_with_debug(true)
+    } else if args == ["windows", "blur", "--obs"] {
+        stream_effects::overlay::blur_with_obs(false)
+    } else if args == ["windows", "blur", "--obs", "--debug"] {
+        stream_effects::overlay::blur_with_obs(true)
     } else if args == ["donations", "test"] {
         stream_effects::donations::test().map_err(|_| "TEST: ошибка репетиции донатов".into())
     } else if args == ["donations", "probe"] {
@@ -76,7 +80,7 @@ fn main() -> ExitCode {
     } else if args == ["streamerbot", "run"] {
         stream_effects::runtime::run()
     } else {
-        Err("Использование: stream-effects demo | windows blur [--debug] | streamerbot probe | streamerbot test | streamerbot run | donations test | donations probe".into())
+        Err("Использование: stream-effects demo | windows blur [--obs] [--debug] | streamerbot probe | streamerbot test | streamerbot run | donations test | donations probe".into())
     };
     exit_code(result)
 }

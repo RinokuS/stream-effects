@@ -66,7 +66,7 @@ An empty list means no payments need attention. Each run creates a new redemptio
 
 ## Local blur on Windows 11 x64
 
-Only `stream-effects windows blur` requests a real overlay. Use a local desktop
+`stream-effects windows blur` requests a real overlay. Use a local desktop
 with transparency enabled. From PowerShell, with the game open:
 
 ```powershell
@@ -81,21 +81,50 @@ again for a new trial. Linux and Docker cannot display the effect.
 
 Live messages on stderr show elapsed time, how F8/F9 was received, monitor count,
 target and overlay bounds, monitor bounds and scale (DPI), filter setup, timer
-start and why the trial ended. If F8 times out in fullscreen, no overlay was
-created. Retry in borderless mode.
+start and why the trial ended. If F8 times out, no overlay was created.
 
 To check overlay visibility, run `cargo run --locked -- windows blur --debug`
-on each monitor in turn. Only this mode reports the executable name (no path)
+on each monitor in turn. Only `--debug` reports the executable name (no path)
 on the first F8, or `имя недоступно` if unavailable. Look for a bright raspberry
 square (32×32 physical pixels) at the top left of the same overlay, above the blur.
 If only the square appears, check the backdrop and blur filter. If neither appears,
 check the selected window, overlay and monitor in the log.
 
 Exit code 0 means the timer elapsed and removal was verified. Check live blur,
-focus and controls on the player's monitor. Exclusive fullscreen may bypass
-the overlay. Record OBS game, window and display capture separately in the
-[acceptance matrix](specs/003-windows-effects/quickstart.md). No game mode has
-been visually verified yet. The trial is independent of purchases and Streamer.bot.
+focus and controls on the player's monitor. **Exclusive fullscreen (FSE)
+is unsupported.** Use windowed or borderless fullscreen mode.
+OBS Game Capture does not include the separate Windows overlay. Record
+the player's view and OBS results separately in the
+[acceptance matrix](specs/003-windows-effects/quickstart.md).
+The trial is independent of purchases and Streamer.bot.
+
+### Show the blur in OBS Game Capture
+
+Test off-air on the same Windows 11 PC. The target is **OBS Studio 33.0.3 x64,
+Direct3D 11, SDR**. Windows capture and timing still need a hands-on check.
+The player sees the game directly. OBS processes its own game texture and
+receives only the effect state through local shared memory.
+
+1. In a test scene, set **Game Capture** to the game you will select with F8.
+   Keep the camera and chat as separate sources. Check that the game is moving.
+2. In **Tools → Scripts → +**, load [stream-effects.lua](integrations/obs/stream-effects.lua).
+   Keep [stream-effects.effect](integrations/obs/stream-effects.effect) beside it.
+   OBS includes LuaJIT; no separate plugin or WebSocket setup is needed.
+3. Open **Filters** on the Game Capture source. Add **Stream Effects** once
+   under **Effect Filters**. Keep the source visible and the filter enabled.
+4. Run `cargo run --locked -- windows blur --obs --debug`, focus that game
+   and press **F8**. Check for moving blur and a raspberry square in the game
+   and OBS. Use `cargo run --locked -- windows blur --obs` for blur alone.
+   Check **F9** and loss of focus in separate trials.
+
+Unloading the script disables its filter so the game stays visible. After
+reloading the script, re-enable the existing filter before the next trial.
+
+The exit code describes the local trial. `OBS: показ не подтверждён` means
+viewers may have missed the effect. The player’s trial continues. Check the
+selected source, the filter and both files, then start a **new** trial.
+Reconnecting cannot replay the previous one. Without `--obs` the application
+does not contact OBS.
 
 ## Streamer.bot: rehearse offline
 
@@ -395,6 +424,8 @@ They leave your demo history untouched.
 | Lost requests or responses and missed redemptions | `cargo test --locked --test reconnect` |
 | Restart recovery, single-instance locking, and write failures | `cargo test --locked --test recovery --test storage_faults` |
 | CLI arguments, output, and exit codes | `cargo test --locked --test cli` |
+| Overlay timing, cleanup and OBS signal | `cargo test --locked --lib overlay` |
+| OBS filter with simulated capture and time (standalone LuaJIT) | `luajit tests/obs_filter.lua` |
 | Streamer.bot rehearsal and manual reconciliation | `cargo test --locked --test sb_contract --test sb_manual` |
 
 ## Storage and recovery
@@ -446,7 +477,8 @@ and [acceptance scenarios](specs/001-stream-effects-v1/quickstart.md).
 ### Roadmap
 
 1. Verify group pauses, cancellations, and fulfillment with a test Twitch reward through Streamer.bot.
-2. Test the first real Windows effect: blurring the player’s display.
+2. Verify the four windowed modes and [test OBS Game Capture off-air](specs/003-windows-effects/quickstart.md).
+   Compare both outputs, check timing and verify recovery after disconnects.
 3. [Test DonationAlerts delivery without a paid bridge](specs/004-donation-integration/quickstart.md).
    Plan a [direct client](specs/004-donation-integration/plan.md) to verify payment
    identity, test events and missed notifications.

@@ -7,6 +7,11 @@ target/
 /dist/
 /.worktrees/
 
+# Compiled Lua and shader checks. Keep the OBS script and effect sources.
+*.luac
+*.ljbc
+*.spv
+
 # Local development tools, notes and agent instructions.
 /.opencode/
 /.specify/
