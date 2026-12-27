@@ -162,7 +162,7 @@ tested in the local dispatcher; they are not interactive commands for `test` or 
    requires verified release and a reliable boundary for new purchases. Repeat
    `check` after a stop, queue change or disconnect. Keep admission closed if unsure.
 
-## DonationAlerts via Stream.Box
+## DonationAlerts via Streamer.bot
 
 **Offline rehearsal** — no accounts, configuration or network:
 
@@ -178,9 +178,10 @@ review after failure or stop. Each run uses fresh temporary state.
 **Observe delivery on the host** — enable the password-protected Streamer.bot
 WebSocket server on `127.0.0.1`. Put only `{"port":8080}` (adjust the port)
 in `.local/donations/config.json` and supply `STREAMERBOT_WS_PASSWORD` through
-the process environment. Follow the [setup and checks](specs/004-donation-integration/quickstart.md)
-to connect Stream.Box. On its DonationAlerts trigger alone, create an action
-with **Execute C# Code** and paste [DonationAlertsProbe.cs](integrations/streamerbot/DonationAlertsProbe.cs).
+the process environment. Create a separate action with **Execute C# Code** and
+paste [DonationAlertsProbe.cs](integrations/streamerbot/DonationAlertsProbe.cs).
+The [local checks (8.1–8.2)](specs/004-donation-integration/quickstart.md)
+use synthetic arguments without a subscription or a DonationAlerts account.
 
 ```sh
 cargo run --locked -- donations probe
@@ -191,6 +192,10 @@ availability: `present` or `missing` for `daAmount` and `daCurrency`. Payment
 ID and test flag default to `unmapped` because their keys are unconfirmed.
 Type `quit` after a report. A disconnect clears the result; EOF fails.
 Exit code 0 confirms delivery in this session, even with missing fields.
+
+For an optional provider test, see step 8.3 and the [security review](specs/004-donation-integration/research.md).
+The free play-code-live module v1.1.0 persists tokens, logs IDs in debug mode
+and can download audio. Use an isolated test profile and test account only.
 
 **NO-GO:** The real route is unverified. A report cannot prove payment identity
 or distinguish a test from a real payment. Observation never feeds the rehearsal,
@@ -442,7 +447,19 @@ and [acceptance scenarios](specs/001-stream-effects-v1/quickstart.md).
 
 1. Verify group pauses, cancellations, and fulfillment with a test Twitch reward through Streamer.bot.
 2. Test the first real Windows effect: blurring the player’s display.
-3. Test independent emergency recovery before enabling effects that persistently change system settings.
+3. [Test DonationAlerts delivery without a paid bridge](specs/004-donation-integration/quickstart.md).
+   Plan a [direct client](specs/004-donation-integration/plan.md) to verify payment
+   identity, test events and missed notifications.
+4. Test independent emergency recovery before enabling effects that persistently change system settings.
+5. **Final milestone: a desktop interface for setup and daily use.** A streamer should be able
+   to start on a clean Windows 11 PC without running terminal commands. The setup wizard will:
+   - Detect installed packages and automatically install all missing prerequisites.
+   - Walk through configuration and account connections one step at a time.
+   - Check each step when the user clicks **Next**, wherever possible. For example, connect to
+     the local Streamer.bot WebSocket server and verify its `Hello` response. An open port alone
+     is not enough.
+   - If a check fails, stay on the step, explain how to fix it, and offer a retry. Ask for
+     manual confirmation when only the user can verify the result, such as visible game blur.
 
 ### Contributing
 

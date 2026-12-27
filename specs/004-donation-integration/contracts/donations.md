@@ -27,6 +27,12 @@
 
 ### Действие `integrations/streamerbot/DonationAlertsProbe.cs`
 
+Локальная проверка использует вымышленные аргументы. Для внешней проверки
+подключать только `Custom → DonationAlerts → Donations → DA: Any donation`
+из play-code-live v1.1.0, без диапазонов. В обоих случаях `PaymentIdKey`
+и `TestFlagKey` пусты. Не выдавать отчёт ручной проверки за сообщение
+провайдера; использовать разные сеансы `probe`.
+
 Пример единственного поддерживаемого кадра после обёртки Streamer.bot:
 
 ```json
